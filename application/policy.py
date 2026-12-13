@@ -56,6 +56,7 @@ class MutationSpec:
     expected_version_argument: str | None = None
     create_result_read_tool: str | None = None
     warning: str | None = None
+    read_calendar_dates: bool = False
 
 
 MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
@@ -87,9 +88,10 @@ MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
         expected_version_argument="expected_version",
     ),
     "planning_patch_meal_plan_slots": MutationSpec(
-        read_tool="planning_get_meal_plan",
+        read_tool="planning_get_meal_calendar",
         target_argument="uuid",
         expected_version_argument="expected_version",
+        read_calendar_dates=True,
     ),
     "planning_transition_meal_plan_status": MutationSpec(
         read_tool="planning_get_meal_plan",

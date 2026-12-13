@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from pydantic import SecretStr
 
-from adapters.output.model import PydanticAIChatModel, _compact_schema
+from adapters.output.model import PydanticAIChatModel, _SYSTEM_PROMPT, _compact_schema
 from domain.errors import ModelUnavailableError
 from domain.models import (
     AssistantDecision,
@@ -110,7 +110,6 @@ def test_model_builds_openai_and_anthropic_adapters() -> None:
     ):
         PydanticAIChatModel(lambda: openai_settings)._get_agent()
     assert agent.called
-
     anthropic_settings = LLMSettings(
         provider="anthropic",
         model_name="model",
@@ -123,3 +122,9 @@ def test_model_builds_openai_and_anthropic_adapters() -> None:
     ):
         PydanticAIChatModel(lambda: anthropic_settings)._get_agent()
     assert agent.called
+
+
+def test_model_requires_a_user_choice_between_multiple_recipe_candidates() -> None:
+    assert "plusieurs recettes plausibles" in _SYSTEM_PROMPT
+    assert "ne choisis jamais à" in _SYSTEM_PROMPT
+    assert "la place de l'utilisateur" in _SYSTEM_PROMPT

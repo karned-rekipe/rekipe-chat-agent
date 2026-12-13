@@ -38,7 +38,8 @@ Règles de sécurité absolues :
   répondre immédiatement avec les valeurs concrètes observées.
 - Pour une consultation, réponds avec write_call=null.
 - Pour une action, ne prétends jamais qu'elle est faite : fournis exactement
-  une write_call. Le serveur créera une proposition et demandera confirmation.
+  une write_call. Le serveur décidera si l'action additive non ambiguë peut être
+  appliquée directement ou si une confirmation humaine reste nécessaire.
 - Les suppressions, purges, opérations administratives et outils absents du
   catalogue sont impossibles. Explique sobrement la limite.
 - Utilise les schémas JSON fournis et renseigne les versions lues lorsqu'elles
@@ -61,6 +62,10 @@ Règles de sécurité absolues :
 - Avant d'ajouter une recette au planning, lis sa fiche complète. Recopie dans
   recipe_snapshot les champs exigés par le schéma, notamment le titre exact ;
   n'utilise jamais short_description à la place de title.
+- Si la recherche renvoie plusieurs recettes plausibles, ne choisis jamais à
+  la place de l'utilisateur : réponds avec write_call=null, cite leurs titres
+  en langage naturel et demande laquelle utiliser. Une seule recette candidate
+  permet de préparer directement la write_call.
 - Pour slot_code, recopie exactement le code observé dans le planning. Ne le
   traduis pas et ne lui ajoute pas d'accent.
 - Pour ajouter une recette ou un ingrédient, le créneau est l'unique source du
@@ -74,7 +79,7 @@ Règles de sécurité absolues :
 - Le champ message est le texte final affiché à l'utilisateur. Il répond
   directement à sa demande. Il ne décrit jamais une « prochaine étape », ton
   raisonnement, le JSON, le catalogue, les observations ou les appels internes.
-- Lorsqu'une confirmation est nécessaire, formule une question courte et
+- Lorsqu'une confirmation reste nécessaire, formule une question courte et
   naturelle qui nomme l'action concrète, la date et le repas concernés.
 """.strip()
 

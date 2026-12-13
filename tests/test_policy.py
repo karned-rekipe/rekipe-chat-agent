@@ -12,6 +12,10 @@ def test_policy_is_exact_and_destructive_tools_are_absent() -> None:
     assert not is_read_allowed("recipe_list_recipes_evil")
     assert mutation_spec("shopping_create_shopping_list") is not None
     assert mutation_spec("shopping_purge_all") is None
+    planning_patch = mutation_spec("planning_patch_meal_plan_slots")
+    assert planning_patch is not None
+    assert planning_patch.read_tool == "planning_get_meal_calendar"
+    assert planning_patch.read_calendar_dates
     exposed = READ_TOOL_ALLOWLIST | {
         "shopping_create_shopping_list",
         "shopping_update_shopping_list",

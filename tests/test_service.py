@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -12,6 +13,8 @@ from application.service import (
     ChatService,
     RequestContext,
     compact_value,
+    deterministic_planning_addition_decision,
+    deterministic_planning_recipe_choice_decision,
     find_uuid,
     model_history,
     needs_planning_action_completion,
@@ -19,7 +22,9 @@ from application.service import (
     needs_slot_attendance_lookup,
     needs_write_call,
     planning_no_attendees_message,
+    proposal_applied_message,
     proposal_confirmation_message,
+    should_auto_apply_planning_addition,
     unwrap_nested_decision,
     validate_tool_arguments,
     validate_mutation_semantics,
@@ -35,10 +40,12 @@ from domain.models import (
     AssistantDecision,
     ChatMessage,
     MessageRole,
+    MutationProposal,
     ProposalStatus,
     ToolCall,
     ToolDefinition,
     ToolObservation,
+    utc_now,
 )
 
 
@@ -47,6 +54,9 @@ class FakeGateway:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.state: dict[str, Any] = {}
         self.fail: set[str] = set()
+        self.recipe_candidates: list[dict[str, Any]] = [
+            {"uuid": "recipe-1", "name": "Cookies"}
+        ]
         self.tools = [
             ToolDefinition(name="recipe_get_profile", input_schema={}),
             ToolDefinition(name="recipe_get_recipe", input_schema={}),
@@ -67,13 +77,20 @@ class FakeGateway:
         if name in self.fail:
             raise RuntimeError("unknown downstream outcome")
         if name == "recipe_list_recipes":
-            return [{"uuid": "recipe-1", "name": "Cookies"}]
+            return deepcopy(self.recipe_candidates)
         if name == "recipe_get_recipe":
             return deepcopy(self.state.get(str(arguments["uuid"])))
         if name == "shopping_get_shopping_list":
             return deepcopy(self.state.get(str(arguments["uuid"])))
         if name == "planning_get_meal_plan":
             return deepcopy(self.state.get(str(arguments["uuid"])))
+        if name == "planning_get_meal_calendar":
+            plans = [
+                value
+                for value in self.state.values()
+                if isinstance(value, dict) and isinstance(value.get("slots"), list)
+            ]
+            return deepcopy(plans[0] if plans else None)
         if name == "shopping_create_shopping_list":
             created = {"uuid": "list-1", "name": arguments["name"], "version": 1}
             self.state["list-1"] = created
@@ -81,6 +98,19 @@ class FakeGateway:
         if name == "shopping_update_shopping_list":
             current = self.state[str(arguments["uuid"])]
             current.update(name=arguments["name"], version=current["version"] + 1)
+            return deepcopy(current)
+        if name == "planning_patch_meal_plan_slots":
+            current = self.state[str(arguments["uuid"])]
+            for operation in arguments["payload"]["operations"]:
+                slot = next(
+                    item
+                    for item in current["slots"]
+                    if item["date"] == operation["slot_date"]
+                    and item["slot_code"] == operation["slot_code"]
+                )
+                if operation["op"] == "add_item":
+                    slot.setdefault("items", []).append(deepcopy(operation["item"]))
+            current["version"] += 1
             return deepcopy(current)
         return {}
 
@@ -296,6 +326,169 @@ def test_proposal_message_is_natural_and_never_uses_model_json() -> None:
     assert proposal_confirmation_message(call) == (
         "J’ajoute « Madeleine » au goûter du 14 décembre pour 8 personnes ?"
     )
+    assert proposal_applied_message(call) == (
+        "C’est fait : « Madeleine » a été ajoutée au goûter du 14 décembre "
+        "pour 8 personnes."
+    )
+
+
+def test_only_explicit_unique_recipe_addition_can_be_auto_applied() -> None:
+    proposal = MutationProposal(
+        session_id="session-1",
+        turn_id="turn-1",
+        tenant_id="foyer-demo",
+        user_id="user-1",
+        tool=ToolCall(
+            name="planning_patch_meal_plan_slots",
+            arguments={
+                "uuid": "plan-1",
+                "payload": {
+                    "operations": [
+                        {
+                            "op": "add_item",
+                            "slot_date": "2026-12-14",
+                            "slot_code": "lunch",
+                            "item": {
+                                "item_type": "recipe",
+                                "recipe_uuid": "recipe-1",
+                            },
+                        }
+                    ]
+                },
+            },
+        ),
+        target={"kind": "planning", "identifier": "plan-1"},
+        before_digest="before",
+        confirmation_digest="confirmation",
+        expires_at=utc_now() + timedelta(minutes=15),
+        purge_at=utc_now() + timedelta(days=30),
+    )
+    explicit_history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Ajoute une salade César demain midi",
+        )
+    ]
+    unique = [
+        ToolObservation(
+            call=ToolCall(name="recipe_list_recipes"),
+            result={"data": [{"uuid": "recipe-1", "name": "Salade César"}]},
+        )
+    ]
+
+    assert should_auto_apply_planning_addition(proposal, unique, explicit_history)
+    assert not should_auto_apply_planning_addition(
+        proposal,
+        [
+            ToolObservation(
+                call=ToolCall(name="recipe_list_recipes"),
+                result=[
+                    {"uuid": "recipe-1", "name": "Cookies"},
+                    {"uuid": "recipe-2", "name": "Cookies de Karine"},
+                ],
+            )
+        ],
+        explicit_history,
+    )
+    assert not should_auto_apply_planning_addition(
+        proposal,
+        unique,
+        [ChatMessage(role=MessageRole.USER, content="Que contient le déjeuner ?")],
+    )
+
+
+def test_unique_recipe_reads_build_the_planning_write_without_another_model_round() -> None:
+    history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Ajoute une salade César demain midi",
+        )
+    ]
+    observations = [
+        ToolObservation(
+            call=ToolCall(
+                name="planning_list_meal_plans",
+                arguments={
+                    "date_from": "2026-12-14",
+                    "date_to": "2026-12-14",
+                },
+            ),
+            result={
+                "data": [
+                    {
+                        "uuid": "plan-1",
+                        "date_start": "2026-11-19",
+                        "date_end": "2026-12-14",
+                    }
+                ]
+            },
+        ),
+        ToolObservation(
+            call=ToolCall(
+                name="recipe_list_recipes",
+                arguments={"name": "salade César"},
+            ),
+            result=[{"uuid": "recipe-1", "name": "salade césar"}],
+        ),
+        ToolObservation(
+            call=ToolCall(
+                name="recipe_get_recipe",
+                arguments={"uuid": "recipe-1"},
+            ),
+            result={
+                "uuid": "recipe-1",
+                "name": "salade césar",
+                "servings": 4,
+                "version": 2,
+                "ingredients": [],
+            },
+        ),
+    ]
+
+    decision = deterministic_planning_addition_decision(history, observations)
+
+    assert decision is not None
+    assert decision.write_call is not None
+    assert decision.write_call.name == "planning_patch_meal_plan_slots"
+    assert decision.write_call.arguments["uuid"] == "plan-1"
+    operation = decision.write_call.arguments["payload"]["operations"][0]
+    assert operation["slot_date"] == "2026-12-14"
+    assert operation["slot_code"] == "lunch"
+    assert operation["item"]["recipe_uuid"] == "recipe-1"
+    assert deterministic_planning_addition_decision(
+        history,
+        [
+            *observations[:2],
+            ToolObservation(
+                call=ToolCall(name="recipe_list_recipes"),
+                result=[
+                    {"uuid": "recipe-1", "name": "Cookies"},
+                    {"uuid": "recipe-2", "name": "Cookies de Karine"},
+                ],
+            ),
+            observations[2],
+        ],
+    ) is None
+
+    choice = deterministic_planning_recipe_choice_decision(
+        history,
+        [
+            observations[0],
+            ToolObservation(
+                call=ToolCall(name="recipe_list_recipes"),
+                result=[
+                    {"uuid": "recipe-1", "name": "cookies (Karine)"},
+                    {"uuid": "recipe-2", "name": "cookies"},
+                ],
+            ),
+        ],
+    )
+    assert choice is not None
+    assert choice.write_call is None
+    assert choice.message == (
+        "J’ai trouvé 2 recettes : « cookies (Karine) » et « cookies ». "
+        "Laquelle veux-tu ajouter ?"
+    )
 
 
 @pytest.mark.asyncio
@@ -411,6 +604,102 @@ async def test_mutation_is_proposed_then_confirmed_once_and_reread() -> None:
         ("shopping_create_shopping_list", {"name": "Goûter"}),
         ("shopping_get_shopping_list", {"uuid": "list-1"}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_unique_recipe_addition_is_applied_and_reported_in_same_turn() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.extend(
+        [
+            ToolDefinition(name="planning_get_meal_calendar", input_schema={}),
+            ToolDefinition(name="planning_patch_meal_plan_slots", input_schema={}),
+        ]
+    )
+    gateway.recipe_candidates = [
+        {"uuid": "recipe-caesar", "name": "Salade César"}
+    ]
+    gateway.state["plan-1"] = {
+        "uuid": "plan-1",
+        "version": 4,
+        "slots": [
+            {
+                "date": "2026-12-14",
+                "slot_code": "lunch",
+                "headcount": 2,
+                "member_ids": ["member-1", "member-2"],
+                "items": [],
+            }
+        ],
+    }
+    gateway.state["recipe-caesar"] = {
+        "uuid": "recipe-caesar",
+        "name": "Salade César",
+        "description": "Une salade complète.",
+        "servings": 4,
+        "version": 2,
+        "ingredients": [],
+    }
+    model = FakeModel(
+        AssistantDecision(
+            message="Je cherche la recette.",
+            read_calls=[
+                ToolCall(name="recipe_list_recipes", arguments={"name": "Salade César"})
+            ],
+        ),
+        AssistantDecision(
+            message="J'ajoute la recette.",
+            write_call=ToolCall(
+                name="planning_patch_meal_plan_slots",
+                arguments={
+                    "uuid": "plan-1",
+                    "payload": {
+                        "operations": [
+                            {
+                                "op": "add_item",
+                                "slot_date": "2026-12-14",
+                                "slot_code": "lunch",
+                                "item": {
+                                    "item_type": "recipe",
+                                    "recipe_uuid": "recipe-caesar",
+                                    "recipe_snapshot": {"title": "Salade César"},
+                                },
+                            }
+                        ]
+                    },
+                },
+            ),
+        ),
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Ajoute une salade César demain midi",
+            context(),
+        )
+    )
+
+    proposal_event_index = next(
+        index for index, event in enumerate(events) if event.event == "proposal"
+    )
+    text_event_index = next(
+        index for index, event in enumerate(events) if event.event == "text_delta"
+    )
+    proposal_data = events[proposal_event_index].data["proposal"]
+    assert proposal_data["status"] == "applied"
+    assert proposal_event_index < text_event_index
+    assert events[text_event_index].data["text"] == (
+        "C’est fait : « Salade César » a été ajoutée au déjeuner du 14 décembre "
+        "pour 2 personnes."
+    )
+    assert any(
+        name == "planning_patch_meal_plan_slots" for name, _arguments in gateway.calls
+    )
+    assert gateway.state["plan-1"]["version"] == 5
+    assert len(gateway.state["plan-1"]["slots"][0]["items"]) == 1
 
 
 @pytest.mark.asyncio
@@ -537,7 +826,7 @@ async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -
     gateway = FakeGateway()
     gateway.tools.extend(
         [
-            ToolDefinition(name="planning_get_meal_plan", input_schema={}),
+            ToolDefinition(name="planning_get_meal_calendar", input_schema={}),
             ToolDefinition(name="planning_list_meal_plans", input_schema={}),
             ToolDefinition(
                 name="planning_patch_meal_plan_slots",
@@ -723,7 +1012,10 @@ async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -
         ("planning_list_meal_plans", {}),
         ("recipe_list_recipes", {}),
         ("recipe_get_recipe", {"uuid": recipe_uuid}),
-        ("planning_get_meal_plan", {"uuid": "plan-1"}),
+        (
+            "planning_get_meal_calendar",
+            {"date_from": "2026-12-14", "date_to": "2026-12-14"},
+        ),
         ("recipe_get_recipe", {"uuid": recipe_uuid}),
     ]
     assert len(model.seen_histories) == 7
@@ -736,7 +1028,7 @@ async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -
         event.data["text"] for event in events if event.event == "text_delta"
     )
     assert text == (
-        "J’ajoute « Salade césar » au déjeuner du 14 décembre pour 2 personnes ?"
+        "J’ajoute « Salade César » au déjeuner du 14 décembre pour 2 personnes ?"
     )
 
 
@@ -873,7 +1165,7 @@ async def test_empty_slot_returns_natural_refusal_without_proposal() -> None:
     gateway = FakeGateway()
     gateway.tools.extend(
         [
-            ToolDefinition(name="planning_get_meal_plan", input_schema={}),
+            ToolDefinition(name="planning_get_meal_calendar", input_schema={}),
             ToolDefinition(name="planning_patch_meal_plan_slots", input_schema={}),
         ]
     )
@@ -924,7 +1216,12 @@ async def test_empty_slot_returns_natural_refusal_without_proposal() -> None:
     )
 
     assert not any(event.event == "proposal" for event in events)
-    assert gateway.calls == [("planning_get_meal_plan", {"uuid": "plan-1"})]
+    assert gateway.calls == [
+        (
+            "planning_get_meal_calendar",
+            {"date_from": "2026-12-14", "date_to": "2026-12-14"},
+        )
+    ]
     text = "".join(
         event.data["text"] for event in events if event.event == "text_delta"
     )
@@ -1065,6 +1362,32 @@ async def test_misplaced_allowed_mutation_becomes_proposal_not_execution() -> No
     session = await service.create_session(context())
     events = await collect(service.stream_turn(session.uuid, "Crée", context()))
     assert any(item.event == "proposal" for item in events)
+    assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_misplaced_mutation_takes_precedence_over_mixed_read_calls() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    model = FakeModel(
+        AssistantDecision(
+            message="Je propose la création.",
+            read_calls=[
+                ToolCall(name="recipe_list_recipes", arguments={}),
+                ToolCall(
+                    name="shopping_create_shopping_list",
+                    arguments={"name": "Canal corrigé"},
+                ),
+            ],
+        )
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(service.stream_turn(session.uuid, "Crée", context()))
+
+    proposal = next(item.data["proposal"] for item in events if item.event == "proposal")
+    assert proposal["tool"]["name"] == "shopping_create_shopping_list"
     assert gateway.calls == []
 
 

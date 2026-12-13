@@ -2,7 +2,7 @@
 
 Service conversationnel transverse de Rekipe. Il conserve un historique court,
 interroge exclusivement la gateway MCP unifiee et transforme toute mutation
-autorisee en proposition explicite avant execution.
+autorisee en proposition persistante avant execution.
 
 ## Frontieres
 
@@ -38,6 +38,11 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 
 - les lectures passent par `read_calls` ;
 - les mutations allowlistees produisent une `MutationProposal` ;
+- un ajout explicite au planning est applique dans le meme tour uniquement si
+  la recherche ne retourne qu'une recette candidate correspondant a l'item ;
+- plusieurs recettes candidates provoquent une demande de choix sans ecriture ;
+- la relecture d'un creneau passe par le calendrier Meal Planner couvrant les
+  dates modifiees, afin d'utiliser ses participants calcules ;
 - les suppressions, purges, fusions, synchronisations et operations
   administratives sont absentes ;
 - une confirmation relit la cible, controle son empreinte/version, acquiert
@@ -45,7 +50,8 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 - une issue downstream incertaine devient `in_doubt` et n'est jamais retentee.
 
 L'ajout d'un outil suit `SKILLS.md` et exige les tests de proposition,
-confirmation, stale, idempotence et relecture.
+confirmation, stale, idempotence et relecture. L'exception additive exige aussi
+un test de resolution unique et un test d'ambiguite sans ecriture.
 
 ## Authentification
 
