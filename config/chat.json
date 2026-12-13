@@ -1,0 +1,20 @@
+{
+  "llm": {
+    "provider": "openai",
+    "model_name": "gpt-5.4-mini",
+    "base_url": null,
+    "api_key": "",
+    "timeout_seconds": 90,
+    "max_turn_tokens": 4096
+  },
+  "secrets": {
+    "resolver": "vault",
+    "mappings": {
+      "llm.api_key": "rekipe/meal-planner-agent/openai"
+    },
+    "vault": {
+      "addr": "http://127.0.0.1:5991",
+      "mount": "kv"
+    }
+  }
+}

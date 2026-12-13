@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from datetime import timedelta
+from fastapi.testclient import TestClient
+
+from adapters.input.api import build_app
+from application.service import RequestContext
+from domain.errors import NotFoundError
+from domain.models import (
+    ChatEvent,
+    ChatSession,
+    MutationProposal,
+    ProposalStatus,
+    ToolCall,
+    utc_now,
+)
+from infrastructure.auth import RequestAuthenticator
+from infrastructure.config import RuntimeSettings
+
+
+def session() -> ChatSession:
+    return ChatSession(
+        tenant_id="foyer",
+        user_id="alice",
+        expires_at=utc_now() + timedelta(days=7),
+    )
+
+
+def proposal() -> MutationProposal:
+    now = utc_now()
+    return MutationProposal(
+        session_id="session-1",
+        turn_id="turn-1",
+        tenant_id="foyer",
+        user_id="alice",
+        tool=ToolCall(name="shopping_create_shopping_list", arguments={"name": "X"}),
+        target={"kind": "shopping", "identifier": None},
+        before_digest="a" * 64,
+        confirmation_digest="b" * 64,
+        expires_at=now + timedelta(minutes=15),
+        purge_at=now + timedelta(days=30),
+    )
+
+
+class StubService:
+    def __init__(self) -> None:
+        self.session = session()
+        self.proposal = proposal()
+
+    async def create_session(self, _ctx: RequestContext) -> ChatSession:
+        return self.session
+
+    async def list_sessions(
+        self, _ctx: RequestContext, *, limit: int = 20
+    ) -> list[ChatSession]:
+        assert limit > 0
+        return [self.session]
+
+    async def get_session(
+        self, session_id: str, _ctx: RequestContext
+    ) -> ChatSession:
+        if session_id == "missing":
+            raise NotFoundError("Conversation introuvable")
+        return self.session
+
+    async def stream_turn(
+        self, session_id: str, content: str, ctx: RequestContext
+    ) -> AsyncIterator[ChatEvent]:
+        if content == "error":
+            raise NotFoundError("Tour introuvable")
+        yield ChatEvent(
+            event="text_delta",
+            session_id=session_id,
+            turn_id="turn",
+            request_id=ctx.request_id,
+            data={"text": "Bonjour"},
+        )
+        yield ChatEvent(
+            event="completed",
+            session_id=session_id,
+            turn_id="turn",
+            request_id=ctx.request_id,
+        )
+
+    async def get_proposal(
+        self, _proposal_id: str, _ctx: RequestContext
+    ) -> MutationProposal:
+        return self.proposal
+
+    async def confirm_proposal(
+        self, _proposal_id: str, digest: str, _ctx: RequestContext
+    ) -> MutationProposal:
+        assert digest == "b" * 64
+        self.proposal.status = ProposalStatus.APPLIED
+        return self.proposal
+
+    async def cancel_proposal(
+        self, _proposal_id: str, _ctx: RequestContext
+    ) -> MutationProposal:
+        self.proposal.status = ProposalStatus.CANCELLED
+        return self.proposal
+
+
+HEADERS = {"X-User-ID": "alice", "X-Tenant-URI": "foyer"}
+
+
+def test_api_contract_and_sse() -> None:
+    initialized: list[str] = []
+
+    async def initialize() -> None:
+        initialized.append("start")
+
+    async def close() -> None:
+        initialized.append("stop")
+
+    service = StubService()
+    app = build_app(
+        service,  # type: ignore[arg-type]
+        RequestAuthenticator(RuntimeSettings(auth_disabled=True)),
+        initialize=initialize,
+        close=close,
+    )
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
+        assert client.get("/ready").json() == {"status": "ready"}
+        created = client.post("/v1/chat/sessions", headers=HEADERS)
+        assert created.status_code == 201
+        assert client.get("/v1/chat/sessions", headers=HEADERS).status_code == 200
+        assert (
+            client.get(
+                f"/v1/chat/sessions/{service.session.uuid}", headers=HEADERS
+            ).status_code
+            == 200
+        )
+        stream = client.post(
+            f"/v1/chat/sessions/{service.session.uuid}/messages/stream",
+            headers=HEADERS,
+            json={"content": "bonjour"},
+        )
+        assert stream.headers["content-type"].startswith("text/event-stream")
+        assert "event: text_delta" in stream.text
+        assert "event: completed" in stream.text
+        assert (
+            client.get(
+                f"/v1/chat/proposals/{service.proposal.uuid}", headers=HEADERS
+            ).status_code
+            == 200
+        )
+        confirmed = client.post(
+            f"/v1/chat/proposals/{service.proposal.uuid}/confirm",
+            headers=HEADERS,
+            json={"confirmation_digest": "b" * 64},
+        )
+        assert confirmed.json()["status"] == "applied"
+        cancelled = client.post(
+            f"/v1/chat/proposals/{service.proposal.uuid}/cancel", headers=HEADERS
+        )
+        assert cancelled.json()["status"] == "cancelled"
+    assert initialized == ["start", "stop"]
+
+
+def test_api_errors_are_sanitized() -> None:
+    service = StubService()
+    app = build_app(
+        service,  # type: ignore[arg-type]
+        RequestAuthenticator(RuntimeSettings(auth_disabled=True)),
+    )
+    client = TestClient(app)
+    missing = client.get("/v1/chat/sessions/missing", headers=HEADERS)
+    assert missing.status_code == 404
+    assert missing.json()["error"]["code"] == "not_found"
+    unauthorized = client.get("/v1/chat/sessions")
+    assert unauthorized.status_code == 403
+    stream = client.post(
+        "/v1/chat/sessions/id/messages/stream",
+        headers=HEADERS,
+        json={"content": "error"},
+    )
+    assert "event: error" in stream.text
+    assert "not_found" in stream.text

@@ -1,0 +1,121 @@
+# Rekipe Chat Agent
+
+Service conversationnel transverse de Rekipe. Il conserve un historique court,
+interroge exclusivement la gateway MCP unifiee et transforme toute mutation
+autorisee en proposition explicite avant execution.
+
+## Frontieres
+
+- API REST/SSE : `http://127.0.0.1:8056`
+- Gateway consommee : `http://127.0.0.1:8051/mcp`
+- Base MongoDB : `rekipe-chat-agent`
+- Aucun endpoint MCP propre et aucune entite Recipe, Planning ou Shopping.
+- Sessions : 7 jours et 50 messages maximum.
+- Propositions confirmables : 15 minutes ; trace expurgee : 30 jours.
+
+L'architecture et les alternatives sont documentees par l'ADR-0006 du
+workspace Rekipe.
+
+## Contrat HTTP
+
+| Methode | Route | Role |
+|---|---|---|
+| `POST` | `/v1/chat/sessions` | Creer une session |
+| `GET` | `/v1/chat/sessions` | Lister les sessions du sujet et du tenant |
+| `GET` | `/v1/chat/sessions/{uuid}` | Relire une session et son historique |
+| `POST` | `/v1/chat/sessions/{uuid}/messages/stream` | Envoyer un message et recevoir les evenements SSE |
+| `GET` | `/v1/chat/proposals/{uuid}` | Relire une proposition |
+| `POST` | `/v1/chat/proposals/{uuid}/confirm` | Confirmer le digest affiche |
+| `POST` | `/v1/chat/proposals/{uuid}/cancel` | Annuler sans mutation |
+
+Evenements SSE : `started`, `progress`, `tool_started`, `tool_finished`,
+`text_delta`, `proposal`, `completed` et `error`.
+
+## Securite des outils
+
+La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
+`application/policy.py` :
+
+- les lectures passent par `read_calls` ;
+- les mutations allowlistees produisent une `MutationProposal` ;
+- les suppressions, purges, fusions, synchronisations et operations
+  administratives sont absentes ;
+- une confirmation relit la cible, controle son empreinte/version, acquiert
+  atomiquement la proposition, appelle l'outil une fois, puis relit le resultat ;
+- une issue downstream incertaine devient `in_doubt` et n'est jamais retentee.
+
+L'ajout d'un outil suit `SKILLS.md` et exige les tests de proposition,
+confirmation, stale, idempotence et relecture.
+
+## Authentification
+
+OAuth est active par defaut. Le service valide signature, issuer, audience,
+expiration, sujet et role `rekipe:mcp-access`. Il propage uniquement :
+
+- `Authorization` ;
+- `X-Tenant-URI` / `X-Tenant-ID` ;
+- `X-Request-ID` ;
+- `traceparent` / `tracestate`.
+
+Le mode local explicite `REKIPE_CHAT_AUTH_DISABLED=true` exige toujours
+`X-User-ID` et `X-Tenant-URI`. Une session ou proposition n'est visible que par
+le meme couple sujet/tenant.
+
+## Configuration
+
+| Variable | Defaut | Usage |
+|---|---|---|
+| `REKIPE_CHAT_HOST` | `127.0.0.1` | Adresse d'ecoute |
+| `REKIPE_CHAT_PORT` | `8056` | Port API |
+| `REKIPE_CHAT_GATEWAY_URL` | `http://127.0.0.1:8051/mcp` | Endpoint MCP unique |
+| `REKIPE_CHAT_MONGODB_URL` | `mongodb://127.0.0.1:5971` | MongoDB |
+| `REKIPE_CHAT_AUTH_DISABLED` | `false` | Bypass local explicite |
+| `REKIPE_CHAT_AUTH_ISSUER_URL` | - | Issuer Keycloak |
+| `REKIPE_CHAT_AUTH_JWKS_URI` | - | JWKS Keycloak |
+| `REKIPE_CHAT_AUTH_AUDIENCE` | `rekipe-chat-agent` | Audience attendue |
+| `REKIPE_CHAT_LLM_MODEL` | `gpt-5.4-mini` | Modele pydantic-ai |
+| `REKIPE_CHAT_LLM_TIMEOUT_SECONDS` | `90` | Timeout fournisseur |
+| `REKIPE_CHAT_LLM_MAX_TOKENS` | `4096` | Budget de sortie par decision |
+
+Le secret OpenAI est resolu par Vault au chemin local deja provisionne
+`rekipe/meal-planner-agent/openai`. Il n'est jamais copie dans MongoDB, les
+logs, les evenements SSE ou la configuration versionnee.
+
+## Lancement local
+
+Depuis la racine du workspace, le chemin canonique provisionne Vault et injecte
+son contexte au processus :
+
+```bash
+./rekipe_dev.sh up mcp-gateway
+./rekipe_dev.sh up chat-agent
+```
+
+Lancement manuel si MongoDB, Vault et la gateway sont deja disponibles :
+
+```bash
+uv sync --frozen --group dev
+REKIPE_CHAT_AUTH_DISABLED=true uv run --frozen python main.py
+```
+
+Smoke local :
+
+```bash
+curl -fsS -X POST http://127.0.0.1:8056/v1/chat/sessions \
+  -H 'X-User-ID: local-user' \
+  -H 'X-Tenant-URI: foyer-demo'
+```
+
+## Qualite
+
+```bash
+make quality
+make precommit
+uv build
+docker build .
+```
+
+Les audits techniques ne contiennent que des identifiants de correlation,
+identifiants conversationnels, outils allowlistes, resultats, durees et
+consommation modele. Sujet et tenant sont haches ; prompts, arguments, bearers
+et resultats metier ne sont pas journalises.
