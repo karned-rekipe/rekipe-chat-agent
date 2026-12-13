@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 READ_TOOL_ALLOWLIST = frozenset(
     {
-        "recipe_get_profile",
         "recipe_get_recipe",
         "recipe_list_recipes",
         "recipe_get_ingredient",

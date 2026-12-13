@@ -8,6 +8,7 @@ from application.policy import (
 
 def test_policy_is_exact_and_destructive_tools_are_absent() -> None:
     assert is_read_allowed("recipe_list_recipes")
+    assert not is_read_allowed("recipe_get_profile")
     assert not is_read_allowed("recipe_list_recipes_evil")
     assert mutation_spec("shopping_create_shopping_list") is not None
     assert mutation_spec("shopping_purge_all") is None

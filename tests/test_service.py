@@ -30,6 +30,7 @@ class FakeGateway:
         self.state: dict[str, Any] = {}
         self.fail: set[str] = set()
         self.tools = [
+            ToolDefinition(name="recipe_get_profile", input_schema={}),
             ToolDefinition(name="recipe_list_recipes", input_schema={}),
             ToolDefinition(name="shopping_create_shopping_list", input_schema={}),
             ToolDefinition(name="shopping_get_shopping_list", input_schema={}),
@@ -64,6 +65,7 @@ class FakeGateway:
 class FakeModel:
     def __init__(self, *decisions: AssistantDecision) -> None:
         self.decisions = list(decisions)
+        self.seen_tool_names: list[str] = []
 
     async def decide(
         self,
@@ -74,6 +76,7 @@ class FakeModel:
     ) -> AssistantDecision:
         assert history
         assert tools
+        self.seen_tool_names = [tool.name for tool in tools]
         return self.decisions.pop(0)
 
     async def stream_text(self, text: str) -> AsyncIterator[str]:
@@ -120,6 +123,19 @@ async def test_read_turn_executes_only_allowlisted_read() -> None:
     assert gateway.calls == [("recipe_list_recipes", {})]
     stored = await service.get_session(session.uuid, context())
     assert stored.messages[-1].content == "J'ai trouvé Cookies."
+
+
+@pytest.mark.asyncio
+async def test_identity_profile_is_never_exposed_to_the_model() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    model = FakeModel(AssistantDecision(message="Bonjour."))
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    await collect(service.stream_turn(session.uuid, "Bonjour", context()))
+
+    assert "recipe_get_profile" not in model.seen_tool_names
 
 
 @pytest.mark.asyncio
