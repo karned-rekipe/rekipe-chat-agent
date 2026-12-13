@@ -68,6 +68,22 @@ async def test_model_decision_and_progressive_chunks() -> None:
     assert _compact_schema({"title": "x", "type": "object", "examples": [1]}) == {
         "type": "object"
     }
+    assert _compact_schema(
+        {
+            "title": "RecipeSnapshot",
+            "type": "object",
+            "properties": {
+                "title": {"title": "Title", "type": "string"},
+                "short_description": {"type": "string"},
+            },
+        }
+    ) == {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "short_description": {"type": "string"},
+        },
+    }
 
 
 @pytest.mark.asyncio

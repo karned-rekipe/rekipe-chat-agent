@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import unicodedata
 from collections.abc import AsyncIterator, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from application.policy import (
@@ -51,6 +53,83 @@ _SENSITIVE_FIELDS = frozenset(
     }
 )
 
+_FRENCH_MONTHS = (
+    "",
+    "janvier",
+    "février",
+    "mars",
+    "avril",
+    "mai",
+    "juin",
+    "juillet",
+    "août",
+    "septembre",
+    "octobre",
+    "novembre",
+    "décembre",
+)
+
+_SLOT_LABELS = {
+    "breakfast": "petit-déjeuner",
+    "lunch": "déjeuner",
+    "gouter": "goûter",
+    "dinner": "dîner",
+}
+
+_ACTION_MARKERS = (
+    "ajoute",
+    "ajouter",
+    "cree",
+    "creer",
+    "modifie",
+    "modifier",
+    "mets",
+    "mettre",
+    "planifie",
+    "planifier",
+    "genere",
+    "generer",
+    "renomme",
+    "renommer",
+    "coche",
+    "cocher",
+)
+
+_CONFIRMATION_MARKERS = (
+    "faut il",
+    "puis je",
+    "dois je",
+    "veux tu que",
+    "souhaites tu",
+    "souhaitez vous",
+    "est ce que je peux",
+    "confirme",
+)
+
+_CLARIFICATION_MARKERS = (
+    "combien",
+    "quel ",
+    "quelle ",
+    "quand",
+    "precise",
+    "lequel",
+    "laquelle",
+)
+
+_MEAL_PLANNING_MARKERS = (
+    "petit dejeuner",
+    "dejeuner",
+    "gouter",
+    "diner",
+    "repas",
+    "planning",
+)
+
+_ATTENDANCE_PHRASE = re.compile(
+    r"\b(?:pour\s+)?\d+\s*(?:personnes?|convives?)\b",
+    flags=re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class RequestContext:
@@ -66,7 +145,21 @@ class ChatLimits:
     proposal_ttl: timedelta = timedelta(minutes=15)
     audit_ttl: timedelta = timedelta(days=30)
     message_limit: int = 50
-    reasoning_rounds: int = 3
+    reasoning_rounds: int = 5
+
+
+class _ProposalCorrectionNeeded(Exception):
+    def __init__(
+        self,
+        errors: list[str],
+        *,
+        status: str = "invalid_target_state",
+        user_message: str | None = None,
+    ) -> None:
+        super().__init__("La proposition doit être corrigée")
+        self.errors = errors
+        self.status = status
+        self.user_message = user_message
 
 
 class ChatService:
@@ -139,82 +232,63 @@ class ChatService:
 
         for _round in range(self._limits.reasoning_rounds):
             decision = await self._model.decide(
-                history=session.messages,
+                history=model_history(session.messages),
                 tools=catalog,
                 observations=observations,
             )
+            decision = unwrap_nested_decision(decision)
             decision = _normalize_decision(decision)
             if decision.read_calls:
-                for call in decision.read_calls:
-                    if not is_read_allowed(call.name):
-                        raise ToolNotAllowedError(
-                            f"Lecture MCP non autorisée: {call.name}"
-                        )
-                    yield self._event(
-                        "tool_started",
-                        session_id,
-                        turn_id,
-                        context,
-                        tool=call.name,
-                    )
-                    result = await self._gateway.call_tool(
-                        call.name,
-                        call.arguments,
-                        context.forwarded_headers,
-                    )
-                    observations.append(
-                        ToolObservation(call=call, result=compact_value(result))
-                    )
-                    yield self._event(
-                        "tool_finished",
-                        session_id,
-                        turn_id,
-                        context,
-                        tool=call.name,
-                    )
+                async for event in self._execute_reads(
+                    decision.read_calls,
+                    observations,
+                    session_id,
+                    turn_id,
+                    context,
+                ):
+                    yield event
                 continue
 
-            proposal: MutationProposal | None = None
-            if decision.write_call is not None:
-                proposal = await self._prepare_proposal(
-                    session=session,
-                    turn_id=turn_id,
-                    call=decision.write_call,
-                    context=context,
+            guidance = decision_guidance(decision, session.messages)
+            if guidance is not None:
+                observations.append(guidance)
+                yield self._event(
+                    "progress",
+                    session_id,
+                    turn_id,
+                    context,
+                    message="Préparation de l'action",
                 )
+                continue
 
-            message = ChatMessage(
-                role=MessageRole.ASSISTANT,
-                content=decision.message,
-                proposal_id=proposal.uuid if proposal else None,
-            )
-            session.messages.append(message)
-            self._touch_session(session)
-            await self._repository.save_session(session)
-            async for delta in self._model.stream_text(decision.message):
-                yield self._event(
-                    "text_delta",
-                    session_id,
-                    turn_id,
-                    context,
-                    text=delta,
+            try:
+                proposal = await self._proposal_from_decision(
+                    decision, catalog, session, turn_id, context
                 )
-            if proposal is not None:
-                yield self._event(
-                    "proposal",
-                    session_id,
-                    turn_id,
-                    context,
-                    proposal=proposal.model_dump(mode="json"),
-                )
-            yield self._event(
-                "completed",
+            except _ProposalCorrectionNeeded as exc:
+                if exc.user_message is not None:
+                    decision = AssistantDecision(message=exc.user_message)
+                    proposal = None
+                else:
+                    observations.append(correction_observation(decision, exc))
+                    yield self._event(
+                        "progress",
+                        session_id,
+                        turn_id,
+                        context,
+                        message="Vérification de l'action",
+                    )
+                    continue
+
+            async for event in self._emit_response(
+                decision,
+                proposal,
+                session,
                 session_id,
                 turn_id,
                 context,
-                proposal_id=proposal.uuid if proposal else None,
-                model_usage=_model_usage(self._model),
-            )
+            ):
+                yield event
             return
 
         fallback = "Je n'ai pas pu terminer cette demande avec les lectures autorisées."
@@ -227,6 +301,100 @@ class ChatService:
             "text_delta", session_id, turn_id, context, text=fallback
         )
         yield self._event("completed", session_id, turn_id, context)
+
+    async def _execute_reads(
+        self,
+        calls: list[ToolCall],
+        observations: list[ToolObservation],
+        session_id: str,
+        turn_id: str,
+        context: RequestContext,
+    ) -> AsyncIterator[ChatEvent]:
+        for call in calls:
+            if not is_read_allowed(call.name):
+                raise ToolNotAllowedError(f"Lecture MCP non autorisée: {call.name}")
+            yield self._event(
+                "tool_started", session_id, turn_id, context, tool=call.name
+            )
+            result = await self._gateway.call_tool(
+                call.name, call.arguments, context.forwarded_headers
+            )
+            observations.append(
+                ToolObservation(call=call, result=compact_value(result))
+            )
+            yield self._event(
+                "tool_finished", session_id, turn_id, context, tool=call.name
+            )
+
+    async def _proposal_from_decision(
+        self,
+        decision: AssistantDecision,
+        catalog: list[ToolDefinition],
+        session: ChatSession,
+        turn_id: str,
+        context: RequestContext,
+    ) -> MutationProposal | None:
+        call = decision.write_call
+        if call is None:
+            return None
+        if mutation_spec(call.name) is None:
+            raise ToolNotAllowedError(f"Mutation MCP non autorisée: {call.name}")
+        errors = [
+            *validate_tool_arguments(call, catalog),
+            *validate_mutation_semantics(call),
+        ]
+        if errors:
+            raise _ProposalCorrectionNeeded(errors, status="invalid_arguments")
+        return await self._prepare_proposal(
+            session=session,
+            turn_id=turn_id,
+            call=call,
+            context=context,
+        )
+
+    async def _emit_response(
+        self,
+        decision: AssistantDecision,
+        proposal: MutationProposal | None,
+        session: ChatSession,
+        session_id: str,
+        turn_id: str,
+        context: RequestContext,
+    ) -> AsyncIterator[ChatEvent]:
+        content = (
+            proposal_confirmation_message(proposal.tool)
+            if proposal is not None
+            else decision.message
+        )
+        session.messages.append(
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=content,
+                proposal_id=proposal.uuid if proposal else None,
+            )
+        )
+        self._touch_session(session)
+        await self._repository.save_session(session)
+        async for delta in self._model.stream_text(content):
+            yield self._event(
+                "text_delta", session_id, turn_id, context, text=delta
+            )
+        if proposal is not None:
+            yield self._event(
+                "proposal",
+                session_id,
+                turn_id,
+                context,
+                proposal=proposal.model_dump(mode="json"),
+            )
+        yield self._event(
+            "completed",
+            session_id,
+            turn_id,
+            context,
+            proposal_id=proposal.uuid if proposal else None,
+            model_usage=_model_usage(self._model),
+        )
 
     async def get_proposal(
         self, proposal_id: str, context: RequestContext
@@ -412,7 +580,19 @@ class ChatService:
         before = await self._read_target(
             spec, call.arguments, context.forwarded_headers
         )
-        arguments = deepcopy(call.arguments)
+        arguments = normalize_mutation_arguments(
+            call.name,
+            before,
+            deepcopy(call.arguments),
+        )
+        target_errors = validate_mutation_target(call.name, before, arguments)
+        if target_errors:
+            raise _ProposalCorrectionNeeded(
+                target_errors,
+                user_message=planning_no_attendees_message(
+                    call.name, before, arguments
+                ),
+            )
         expected_versions: dict[str, int] = {}
         if spec.expected_version_argument and isinstance(before, dict):
             version = before.get("version")
@@ -607,18 +787,621 @@ def _model_usage(model: ChatModel) -> dict[str, int]:
 
 
 def _normalize_decision(decision: AssistantDecision) -> AssistantDecision:
-    misplaced_mutations = [
-        call for call in decision.read_calls if mutation_spec(call.name) is not None
-    ]
+    misplaced_read = decision.write_call
+    if misplaced_read is not None and is_read_allowed(misplaced_read.name):
+        return _move_write_call_to_reads(decision, misplaced_read)
+    misplaced_mutations = _mutation_calls(decision.read_calls)
     if not misplaced_mutations:
         return decision
-    regular_reads = [call for call in decision.read_calls if is_read_allowed(call.name)]
-    if (
-        len(misplaced_mutations) == 1
-        and not regular_reads
-        and decision.write_call is None
-    ):
+    can_move = len(misplaced_mutations) == 1 and not _read_calls(decision.read_calls)
+    if can_move and decision.write_call is None:
         return decision.model_copy(
             update={"read_calls": [], "write_call": misplaced_mutations[0]}
         )
     raise ToolNotAllowedError("Une mutation a été placée dans un canal non autorisé")
+
+
+def _mutation_calls(calls: list[ToolCall]) -> list[ToolCall]:
+    return [call for call in calls if mutation_spec(call.name) is not None]
+
+
+def _read_calls(calls: list[ToolCall]) -> list[ToolCall]:
+    return [call for call in calls if is_read_allowed(call.name)]
+
+
+def _move_write_call_to_reads(
+    decision: AssistantDecision,
+    call: ToolCall,
+) -> AssistantDecision:
+    if len(decision.read_calls) >= 5:
+        raise ToolNotAllowedError("Trop de lectures demandées dans ce tour")
+    return decision.model_copy(
+        update={"read_calls": [*decision.read_calls, call], "write_call": None}
+    )
+
+
+def unwrap_nested_decision(decision: AssistantDecision) -> AssistantDecision:
+    message = decision.message.strip()
+    if not (message.startswith("{") and message.endswith("}")):
+        return decision
+    try:
+        nested = AssistantDecision.model_validate(json.loads(message))
+    except (ValueError, TypeError):
+        return decision
+    if decision.read_calls or decision.write_call is not None:
+        return decision.model_copy(update={"message": nested.message})
+    return nested
+
+
+def needs_write_call(
+    decision: AssistantDecision,
+    history: list[ChatMessage],
+) -> bool:
+    if decision.read_calls or decision.write_call is not None:
+        return False
+    message = _normalized_text(decision.message)
+    confirmation = _contains_marker(message, _CONFIRMATION_MARKERS)
+    clarification = _contains_marker(message, _CLARIFICATION_MARKERS)
+    bare_question = decision.message.rstrip().endswith("?") and not clarification
+    if not confirmation and not bare_question:
+        return False
+    return _contains_marker(_recent_user_text(history), _ACTION_MARKERS)
+
+
+def needs_slot_attendance_lookup(
+    decision: AssistantDecision,
+    history: list[ChatMessage],
+) -> bool:
+    if decision.read_calls or decision.write_call is not None:
+        return False
+    message = _normalized_text(decision.message)
+    discusses_headcount = "personne" in message or "convive" in message
+    user_text = _recent_user_text(history)
+    planning_action = _contains_marker(user_text, _ACTION_MARKERS) and _contains_marker(
+        user_text, _MEAL_PLANNING_MARKERS
+    )
+    return discusses_headcount and planning_action
+
+
+def needs_planning_action_completion(
+    decision: AssistantDecision,
+    history: list[ChatMessage],
+) -> bool:
+    if decision.read_calls or decision.write_call is not None:
+        return False
+    user_text = _recent_user_text(history)
+    planning_action = _contains_marker(user_text, _ACTION_MARKERS) and _contains_marker(
+        user_text, _MEAL_PLANNING_MARKERS
+    )
+    message = _normalized_text(decision.message)
+    stalled = _contains_marker(
+        message,
+        ("snapshot", "preparation", "si tu veux", "il me manque", "attendre"),
+    )
+    return planning_action and stalled
+
+
+def decision_guidance(
+    decision: AssistantDecision,
+    history: list[ChatMessage],
+) -> ToolObservation | None:
+    if needs_planning_action_completion(decision, history):
+        return ToolObservation(
+            call=ToolCall(name="application_planning_completion_check"),
+            result={
+                "status": "planning_action_incomplete",
+                "instruction": (
+                    "La demande est complète. Lis la fiche complète de la recette "
+                    "candidate avec recipe_get_recipe, puis fournis la write_call. "
+                    "Ne demande pas une permission ou une information déjà disponible."
+                ),
+            },
+        )
+    if needs_slot_attendance_lookup(decision, history):
+        return ToolObservation(
+            call=ToolCall(name="application_slot_attendance_check"),
+            result={
+                "status": "slot_lookup_required",
+                "instruction": (
+                    "Ne demande jamais le nombre de personnes. Lis le planning : "
+                    "le créneau est l'unique source des participants et du nombre."
+                ),
+            },
+        )
+    if not needs_write_call(decision, history):
+        return None
+    return ToolObservation(
+        call=ToolCall(name="application_confirmation_check"),
+        result={
+            "status": "missing_write_call",
+            "instruction": (
+                "La question de confirmation doit contenir la write_call complète. "
+                "Ne demande pas une seconde confirmation sans proposition exécutable."
+            ),
+        },
+    )
+
+
+def correction_observation(
+    decision: AssistantDecision,
+    correction: _ProposalCorrectionNeeded,
+) -> ToolObservation:
+    call = decision.write_call or ToolCall(name="application_validation")
+    return ToolObservation(
+        call=call,
+        result={
+            "status": correction.status,
+            "errors": correction.errors,
+            "instruction": (
+                "Corrige l'appel avec le schéma et l'état lus. "
+                "Ne prétends pas que l'action a été effectuée."
+            ),
+        },
+    )
+
+
+def _recent_user_text(history: list[ChatMessage]) -> str:
+    return " ".join(
+        _normalized_text(item.content)
+        for item in history[-6:]
+        if item.role is MessageRole.USER
+    )
+
+
+def model_history(history: list[ChatMessage]) -> list[ChatMessage]:
+    user_text = _recent_user_text(history)
+    planning_action = _contains_marker(user_text, _ACTION_MARKERS) and _contains_marker(
+        user_text, _MEAL_PLANNING_MARKERS
+    )
+    if not planning_action:
+        return history
+    return [_planning_aware_message(item) for item in history]
+
+
+def _planning_aware_message(message: ChatMessage) -> ChatMessage:
+    content = _ATTENDANCE_PHRASE.sub(
+        "pour les participants inscrits sur le créneau",
+        message.content,
+    )
+    normalized = _normalized_text(content).strip()
+    if message.role is MessageRole.USER and normalized.isdigit():
+        content = "Utilise les participants inscrits sur le créneau."
+    if message.role is MessageRole.ASSISTANT and (
+        "combien" in normalized and "personne" in normalized
+    ):
+        content = "Le nombre de personnes vient du créneau du planning."
+    return message if content == message.content else message.model_copy(update={"content": content})
+
+
+def _contains_marker(value: str, markers: tuple[str, ...]) -> bool:
+    return any(marker in value for marker in markers)
+
+
+def proposal_confirmation_message(call: ToolCall) -> str:
+    if call.name == "planning_patch_meal_plan_slots":
+        payload = call.arguments.get("payload")
+        operations = payload.get("operations") if isinstance(payload, Mapping) else None
+        if isinstance(operations, list) and len(operations) == 1:
+            operation = operations[0]
+            if isinstance(operation, Mapping) and operation.get("op") == "add_item":
+                item = operation.get("item")
+                if isinstance(item, Mapping):
+                    subject = _planning_item_label(item)
+                    slot = _SLOT_LABELS.get(
+                        str(operation.get("slot_code")),
+                        str(operation.get("slot_code", "repas")),
+                    )
+                    planned_date = _french_date(operation.get("slot_date"))
+                    headcount = item.get("headcount")
+                    people = (
+                        f" pour {headcount} personnes"
+                        if isinstance(headcount, int) and headcount > 0
+                        else ""
+                    )
+                    return (
+                        f"J’ajoute {subject} au {slot} du {planned_date}"
+                        f"{people} ?"
+                    )
+    labels = {
+        "recipe_create_recipe": "cette recette",
+        "recipe_update_recipe": "cette modification de recette",
+        "recipe_patch_recipe": "cette modification de recette",
+        "recipe_patch_ingredient_catalog_assignment": "ce classement d’ingrédient",
+        "planning_create_meal_plan": "ce nouveau planning",
+        "planning_update_meal_plan": "cette modification du planning",
+        "planning_transition_meal_plan_status": "ce changement du planning",
+        "shopping_create_shopping_list": "cette nouvelle liste de courses",
+        "shopping_generate_shopping_list_from_meal_plan": "ces courses",
+        "shopping_generate_shopping_list_from_period": "ces courses",
+        "shopping_update_shopping_list": "cette modification des courses",
+        "shopping_add_manual_shopping_item": "cet ajout aux courses",
+        "shopping_set_shopping_item_checked": "ce changement dans les courses",
+    }
+    return f"J’applique {labels.get(call.name, 'cette modification')} dans Rekipe ?"
+
+
+def _planning_item_label(item: Mapping[str, Any]) -> str:
+    snapshot = item.get("recipe_snapshot")
+    title = snapshot.get("title") if isinstance(snapshot, Mapping) else None
+    if isinstance(title, str) and title.strip():
+        return f"« {title.strip().capitalize()} »"
+    ingredient_name = item.get("ingredient_name")
+    if isinstance(ingredient_name, str) and ingredient_name.strip():
+        return f"« {ingredient_name.strip()} »"
+    note = item.get("note")
+    if isinstance(note, str) and note.strip():
+        return f"la note « {note.strip()} »"
+    return "cet élément"
+
+
+def _french_date(value: Any) -> str:
+    if isinstance(value, date):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = date.fromisoformat(value)
+        except ValueError:
+            return value
+    else:
+        return "jour demandé"
+    return f"{parsed.day} {_FRENCH_MONTHS[parsed.month]}"
+
+
+def _normalized_text(value: str) -> str:
+    decomposed = unicodedata.normalize("NFD", value)
+    return "".join(
+        character.casefold() if character.isalnum() else " "
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+
+
+def validate_tool_arguments(
+    call: ToolCall,
+    catalog: list[ToolDefinition],
+) -> list[str]:
+    definition = next((item for item in catalog if item.name == call.name), None)
+    if definition is None:
+        return [f"outil absent du catalogue: {call.name}"]
+    return _json_schema_errors(definition.input_schema, call.arguments, path="arguments")
+
+
+def validate_mutation_semantics(call: ToolCall) -> list[str]:
+    if call.name != "planning_patch_meal_plan_slots":
+        return []
+    payload = call.arguments.get("payload")
+    operations = payload.get("operations") if isinstance(payload, Mapping) else None
+    if not isinstance(operations, list):
+        return []
+    errors: list[str] = []
+    for index, operation in enumerate(operations):
+        item = operation.get("item") if isinstance(operation, Mapping) else None
+        if not isinstance(item, Mapping) or item.get("item_type") != "note":
+            continue
+        note = item.get("note")
+        if isinstance(note, str) and note.strip().casefold().startswith("ajouter "):
+            errors.append(
+                f"arguments.payload.operations[{index}].item: "
+                "une note 'Ajouter ...' ne remplace pas une recette; "
+                "chercher puis utiliser l'item recipe"
+            )
+    return errors
+
+
+def _json_schema_errors(schema: Any, value: Any, *, path: str) -> list[str]:
+    if not isinstance(schema, Mapping) or not schema:
+        return []
+    union_errors = _json_union_errors(schema, value, path)
+    if union_errors is not None:
+        return union_errors
+    scalar_errors = _json_scalar_errors(schema, value, path)
+    if scalar_errors:
+        return scalar_errors
+    if isinstance(value, Mapping):
+        return _json_object_errors(schema, value, path)
+    if isinstance(value, list):
+        return _json_array_errors(schema, value, path)
+    return []
+
+
+def _json_union_errors(
+    schema: Mapping[str, Any],
+    value: Any,
+    path: str,
+) -> list[str] | None:
+    any_of = schema.get("anyOf")
+    if not isinstance(any_of, list):
+        return None
+    candidates = [
+        _json_schema_errors(candidate, value, path=path) for candidate in any_of
+    ]
+    if any(not errors for errors in candidates):
+        return []
+    return min(candidates, key=len, default=[f"{path}: valeur invalide"])
+
+
+def _json_scalar_errors(
+    schema: Mapping[str, Any],
+    value: Any,
+    path: str,
+) -> list[str]:
+    expected_type = schema.get("type")
+    if isinstance(expected_type, str) and not _matches_json_type(value, expected_type):
+        return [f"{path}: type {expected_type} attendu"]
+    enum = schema.get("enum")
+    if isinstance(enum, list) and value not in enum:
+        return [f"{path}: valeur hors des choix autorisés"]
+    return []
+
+
+def _json_object_errors(
+    schema: Mapping[str, Any],
+    value: Mapping[str, Any],
+    path: str,
+) -> list[str]:
+    errors = _json_required_errors(schema.get("required"), value, path)
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        return errors
+    errors.extend(_json_unknown_property_errors(schema, properties, value, path))
+    for name, item in value.items():
+        child_schema = properties.get(name)
+        if child_schema is not None:
+            errors.extend(
+                _json_schema_errors(child_schema, item, path=f"{path}.{name}")
+            )
+    return errors
+
+
+def _json_required_errors(
+    required: Any,
+    value: Mapping[str, Any],
+    path: str,
+) -> list[str]:
+    if not isinstance(required, list):
+        return []
+    return [
+        f"{path}.{name}: champ obligatoire manquant"
+        for name in required
+        if isinstance(name, str) and name not in value
+    ]
+
+
+def _json_unknown_property_errors(
+    schema: Mapping[str, Any],
+    properties: Mapping[str, Any],
+    value: Mapping[str, Any],
+    path: str,
+) -> list[str]:
+    if schema.get("additionalProperties") is not False:
+        return []
+    return [f"{path}.{name}: champ inconnu" for name in value if name not in properties]
+
+
+def _json_array_errors(
+    schema: Mapping[str, Any],
+    value: list[Any],
+    path: str,
+) -> list[str]:
+    item_schema = schema.get("items")
+    if item_schema is None:
+        return []
+    errors: list[str] = []
+    for index, item in enumerate(value):
+        errors.extend(_json_schema_errors(item_schema, item, path=f"{path}[{index}]"))
+    return errors
+
+
+def _matches_json_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "object":
+        return isinstance(value, Mapping)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "null":
+        return value is None
+    return True
+
+
+def normalize_mutation_arguments(
+    name: str,
+    before: Any,
+    arguments: dict[str, Any],
+) -> dict[str, Any]:
+    if name != "planning_patch_meal_plan_slots" or not isinstance(before, Mapping):
+        return arguments
+    context = _planning_patch_context(before, arguments)
+    if context is None:
+        return arguments
+    operations, slots = context
+    available = _slots_by_normalized_key(slots)
+    for operation in operations:
+        _normalize_planning_operation(operation, available)
+    return arguments
+
+
+def validate_mutation_target(
+    name: str,
+    before: Any,
+    arguments: Mapping[str, Any],
+) -> list[str]:
+    if name != "planning_patch_meal_plan_slots" or not isinstance(before, Mapping):
+        return []
+    context = _planning_patch_context(before, arguments)
+    if context is None:
+        return []
+    operations, slots = context
+    current_slots = {
+        (slot.get("date"), slot.get("slot_code")): slot
+        for slot in slots
+        if isinstance(slot, Mapping)
+    }
+    errors: list[str] = []
+    for index, operation in enumerate(operations):
+        error = _planning_operation_target_error(index, operation, current_slots)
+        if error is not None:
+            errors.append(error)
+    return errors
+
+
+def planning_no_attendees_message(
+    name: str,
+    before: Any,
+    arguments: Mapping[str, Any],
+) -> str | None:
+    if name != "planning_patch_meal_plan_slots" or not isinstance(before, Mapping):
+        return None
+    context = _planning_patch_context(before, arguments)
+    if context is None:
+        return None
+    operations, slots = context
+    current_slots = {
+        (slot.get("date"), slot.get("slot_code")): slot
+        for slot in slots
+        if isinstance(slot, Mapping)
+    }
+    for operation in operations:
+        message = _operation_no_attendees_message(operation, current_slots)
+        if message is not None:
+            return message
+    return None
+
+
+def _planning_patch_context(
+    before: Mapping[str, Any],
+    arguments: Mapping[str, Any],
+) -> tuple[list[Any], list[Any]] | None:
+    payload = arguments.get("payload")
+    operations = payload.get("operations") if isinstance(payload, Mapping) else None
+    slots = before.get("slots")
+    if not isinstance(operations, list) or not isinstance(slots, list):
+        return None
+    return operations, slots
+
+
+def _slots_by_normalized_key(
+    slots: list[Any],
+) -> dict[tuple[str, str], list[Mapping[str, Any]]]:
+    available: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for slot in slots:
+        if not isinstance(slot, Mapping):
+            continue
+        slot_date = slot.get("date")
+        slot_code = slot.get("slot_code")
+        if isinstance(slot_date, str) and isinstance(slot_code, str):
+            key = (slot_date, _normalized_slot_code(slot_code))
+            available.setdefault(key, []).append(slot)
+    return available
+
+
+def _normalize_planning_operation(
+    operation: Any,
+    slots: Mapping[tuple[str, str], list[Mapping[str, Any]]],
+) -> None:
+    if not isinstance(operation, dict):
+        return
+    slot_date = operation.get("slot_date")
+    slot_code = operation.get("slot_code")
+    if not isinstance(slot_date, str) or not isinstance(slot_code, str):
+        return
+    candidates = slots.get((slot_date, _normalized_slot_code(slot_code)), [])
+    if len(candidates) != 1:
+        return
+    slot = candidates[0]
+    operation["slot_code"] = slot.get("slot_code")
+    _copy_slot_attendance_to_item(operation, slot)
+
+
+def _copy_slot_attendance_to_item(
+    operation: dict[str, Any],
+    slot: Mapping[str, Any],
+) -> None:
+    if operation.get("op") != "add_item":
+        return
+    item = operation.get("item")
+    if not isinstance(item, dict) or item.get("item_type") not in {
+        "recipe",
+        "ingredient",
+    }:
+        return
+    member_ids = slot.get("member_ids")
+    safe_member_ids = list(member_ids) if isinstance(member_ids, list) else []
+    item["member_ids"] = safe_member_ids
+    headcount = _slot_headcount(slot)
+    if headcount > 0:
+        item["headcount"] = headcount
+    else:
+        item.pop("headcount", None)
+
+
+def _slot_headcount(slot: Mapping[str, Any]) -> int:
+    headcount = slot.get("headcount")
+    if isinstance(headcount, int) and not isinstance(headcount, bool) and headcount > 0:
+        return headcount
+    member_ids = slot.get("member_ids")
+    return len(member_ids) if isinstance(member_ids, list) else 0
+
+
+def _is_attendance_bound_add(operation: Any) -> bool:
+    if not isinstance(operation, Mapping) or operation.get("op") != "add_item":
+        return False
+    item = operation.get("item")
+    return isinstance(item, Mapping) and item.get("item_type") in {
+        "recipe",
+        "ingredient",
+    }
+
+
+def _planning_operation_target_error(
+    index: int,
+    operation: Any,
+    slots: Mapping[tuple[Any, Any], Mapping[str, Any]],
+) -> str | None:
+    if not _is_attendance_bound_add(operation):
+        return None
+    slot = slots.get((operation.get("slot_date"), operation.get("slot_code")))
+    if slot is None:
+        return f"arguments.payload.operations[{index}]: créneau introuvable"
+    if _slot_headcount(slot) > 0:
+        return None
+    return (
+        f"arguments.payload.operations[{index}].item.headcount: "
+        "aucun convive présent sur le créneau"
+    )
+
+
+def _operation_no_attendees_message(
+    operation: Any,
+    slots: Mapping[tuple[Any, Any], Mapping[str, Any]],
+) -> str | None:
+    if not _is_attendance_bound_add(operation):
+        return None
+    slot = slots.get((operation.get("slot_date"), operation.get("slot_code")))
+    if slot is None or _slot_headcount(slot) > 0:
+        return None
+    item = operation.get("item")
+    subject = _planning_item_label(item) if isinstance(item, Mapping) else "cet élément"
+    slot_code = str(operation.get("slot_code", "repas"))
+    slot_label = _SLOT_LABELS.get(slot_code, slot_code)
+    planned_date = _french_date(operation.get("slot_date"))
+    return (
+        f"Je ne peux pas ajouter {subject} au {slot_label} du {planned_date} : "
+        "personne ne sera là sur ce créneau."
+    )
+
+
+def _normalized_slot_code(value: str) -> str:
+    decomposed = unicodedata.normalize("NFD", value)
+    without_accents = "".join(
+        character
+        for character in decomposed
+        if not unicodedata.combining(character)
+    )
+    return without_accents.casefold()

@@ -7,7 +7,23 @@ from typing import Any
 import pytest
 
 from adapters.output.repository import MemoryConversationRepository
-from application.service import ChatService, RequestContext, compact_value, find_uuid
+from application.service import (
+    ChatService,
+    RequestContext,
+    compact_value,
+    find_uuid,
+    model_history,
+    needs_planning_action_completion,
+    normalize_mutation_arguments,
+    needs_slot_attendance_lookup,
+    needs_write_call,
+    planning_no_attendees_message,
+    proposal_confirmation_message,
+    unwrap_nested_decision,
+    validate_tool_arguments,
+    validate_mutation_semantics,
+    validate_mutation_target,
+)
 from domain.errors import (
     ExecutionInDoubtError,
     NotFoundError,
@@ -17,6 +33,7 @@ from domain.errors import (
 from domain.models import (
     AssistantDecision,
     ChatMessage,
+    MessageRole,
     ProposalStatus,
     ToolCall,
     ToolDefinition,
@@ -50,6 +67,8 @@ class FakeGateway:
         if name == "recipe_list_recipes":
             return [{"uuid": "recipe-1", "name": "Cookies"}]
         if name == "shopping_get_shopping_list":
+            return deepcopy(self.state.get(str(arguments["uuid"])))
+        if name == "planning_get_meal_plan":
             return deepcopy(self.state.get(str(arguments["uuid"])))
         if name == "shopping_create_shopping_list":
             created = {"uuid": "list-1", "name": arguments["name"], "version": 1}
@@ -94,6 +113,129 @@ def context(*, tenant: str = "foyer-demo", user: str = "user-1") -> RequestConte
 
 async def collect(stream: AsyncIterator[Any]) -> list[Any]:
     return [item async for item in stream]
+
+
+def test_nested_structured_message_is_unwrapped_before_display() -> None:
+    decision = AssistantDecision(
+        message=(
+            '{"message":"Pour combien de personnes ?",'
+            '"read_calls":[],"write_call":null}'
+        )
+    )
+
+    assert unwrap_nested_decision(decision) == AssistantDecision(
+        message="Pour combien de personnes ?"
+    )
+
+
+def test_confirmation_question_requires_an_executable_write_call() -> None:
+    history = [
+        ChatMessage(role=MessageRole.USER, content="Ajoute des madeleines demain"),
+        ChatMessage(role=MessageRole.ASSISTANT, content="Pour combien de personnes ?"),
+        ChatMessage(role=MessageRole.USER, content="8"),
+    ]
+
+    assert needs_write_call(
+        AssistantDecision(message="Ajouter les madeleines pour 8 personnes ?"),
+        history,
+    )
+    assert not needs_write_call(
+        AssistantDecision(message="Pour combien de personnes ?"),
+        history[:1],
+    )
+    assert not needs_write_call(
+        AssistantDecision(message="Voici votre planning."),
+        history,
+    )
+
+
+def test_model_history_ignores_user_headcount_for_planning_action() -> None:
+    history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Ajoute des madeleines au goûter demain",
+        ),
+        ChatMessage(role=MessageRole.ASSISTANT, content="Pour combien de personnes ?"),
+        ChatMessage(role=MessageRole.USER, content="8"),
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Finalement, ajoute-les pour 99 convives",
+        ),
+    ]
+
+    sanitized = model_history(history)
+
+    assert sanitized[0].content == history[0].content
+    assert sanitized[1].content == "Le nombre de personnes vient du créneau du planning."
+    assert sanitized[2].content == "Utilise les participants inscrits sur le créneau."
+    assert sanitized[3].content == (
+        "Finalement, ajoute-les pour les participants inscrits sur le créneau"
+    )
+    assert [message.content for message in history] == [
+        "Ajoute des madeleines au goûter demain",
+        "Pour combien de personnes ?",
+        "8",
+        "Finalement, ajoute-les pour 99 convives",
+    ]
+    assert needs_planning_action_completion(
+        AssistantDecision(
+            message=(
+                "Il me manque le snapshot complet. Je peux continuer si tu veux."
+            )
+        ),
+        history,
+    )
+
+
+def test_planning_headcount_questions_are_not_returned_to_the_user() -> None:
+    assert needs_slot_attendance_lookup(
+        AssistantDecision(message="Pour combien de personnes ?"),
+        [
+            ChatMessage(
+                role=MessageRole.USER,
+                content="Ajoute des madeleines au goûter demain",
+            )
+        ],
+    )
+    assert needs_slot_attendance_lookup(
+        AssistantDecision(
+            message=(
+                "Le créneau ne peut accueillir qu’un maximum de 20 convives."
+            )
+        ),
+        [
+            ChatMessage(
+                role=MessageRole.USER,
+                content="Ajoute des madeleines au goûter aujourd'hui pour 99 personnes",
+            )
+        ],
+    )
+
+
+def test_proposal_message_is_natural_and_never_uses_model_json() -> None:
+    call = ToolCall(
+        name="planning_patch_meal_plan_slots",
+        arguments={
+            "payload": {
+                "operations": [
+                    {
+                        "op": "add_item",
+                        "slot_date": "2026-12-14",
+                        "slot_code": "gouter",
+                        "item": {
+                            "item_type": "recipe",
+                            "headcount": 8,
+                            "recipe_snapshot": {"title": "madeleine"},
+                        },
+                    }
+                ]
+            }
+        },
+    )
+
+    assert proposal_confirmation_message(call) == (
+        "J’ajoute « Madeleine » au goûter du 14 décembre pour 8 personnes ?"
+    )
 
 
 @pytest.mark.asyncio
@@ -173,6 +315,312 @@ async def test_mutation_is_proposed_then_confirmed_once_and_reread() -> None:
         ("shopping_create_shopping_list", {"name": "Goûter"}),
         ("shopping_get_shopping_list", {"uuid": "list-1"}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_invalid_write_arguments_are_corrected_before_proposal() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.append(
+        ToolDefinition(
+            name="planning_create_meal_plan",
+            input_schema={
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "object",
+                        "required": ["recipe_snapshot"],
+                        "properties": {
+                            "recipe_snapshot": {
+                                "type": "object",
+                                "required": ["title"],
+                                "properties": {"title": {"type": "string"}},
+                            }
+                        },
+                    }
+                },
+            },
+        )
+    )
+    invalid = ToolCall(
+        name="planning_create_meal_plan",
+        arguments={"payload": {"recipe_snapshot": {}}},
+    )
+    valid = ToolCall(
+        name="planning_create_meal_plan",
+        arguments={"payload": {"recipe_snapshot": {"title": "Madeleine"}}},
+    )
+    model = FakeModel(
+        AssistantDecision(message="Je propose l'ajout.", write_call=invalid),
+        AssistantDecision(message="J'ajoute Madeleine ?", write_call=valid),
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(service.stream_turn(session.uuid, "Ajoute Madeleine", context()))
+
+    proposals = [item for item in events if item.event == "proposal"]
+    assert len(proposals) == 1
+    assert proposals[0].data["proposal"]["tool"]["arguments"] == valid.arguments
+    assert gateway.calls == []
+
+
+def test_tool_argument_validation_reports_nested_required_field() -> None:
+    call = ToolCall(
+        name="planning_create_meal_plan",
+        arguments={"payload": {"recipe_snapshot": {"short_description": "Madeleines"}}},
+    )
+    catalog = [
+        ToolDefinition(
+            name=call.name,
+            input_schema={
+                "type": "object",
+                "required": ["payload"],
+                "properties": {
+                    "payload": {
+                        "type": "object",
+                        "properties": {
+                            "recipe_snapshot": {
+                                "type": "object",
+                                "required": ["title"],
+                                "properties": {
+                                    "title": {"type": "string"},
+                                    "short_description": {"type": "string"},
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+        )
+    ]
+
+    assert validate_tool_arguments(call, catalog) == [
+        "arguments.payload.recipe_snapshot.title: champ obligatoire manquant"
+    ]
+
+
+def test_planning_slot_code_is_canonicalized_from_current_plan() -> None:
+    arguments = {
+        "uuid": "plan-1",
+        "payload": {
+            "operations": [
+                {
+                    "op": "add",
+                    "slot_date": "2026-12-14",
+                    "slot_code": "goûter",
+                    "item": {"item_type": "recipe"},
+                }
+            ]
+        },
+    }
+    before = {
+        "slots": [
+            {"date": "2026-12-14", "slot_code": "gouter"},
+            {"date": "2026-12-14", "slot_code": "dinner"},
+        ]
+    }
+
+    normalized = normalize_mutation_arguments(
+        "planning_patch_meal_plan_slots",
+        before,
+        arguments,
+    )
+
+    assert normalized["payload"]["operations"][0]["slot_code"] == "gouter"
+
+
+def test_planning_action_note_cannot_replace_a_recipe() -> None:
+    call = ToolCall(
+        name="planning_patch_meal_plan_slots",
+        arguments={
+            "payload": {
+                "operations": [
+                    {
+                        "op": "add",
+                        "slot_date": "2026-12-14",
+                        "slot_code": "gouter",
+                        "item": {
+                            "item_type": "note",
+                            "note": "Ajouter des madeleines",
+                        },
+                    }
+                ]
+            }
+        },
+    )
+
+    assert validate_mutation_semantics(call) == [
+        "arguments.payload.operations[0].item: "
+        "une note 'Ajouter ...' ne remplace pas une recette; "
+        "chercher puis utiliser l'item recipe"
+    ]
+
+
+def test_planning_recipe_uses_only_slot_attendance() -> None:
+    arguments: dict[str, Any] = {
+        "uuid": "plan-1",
+        "payload": {
+            "operations": [
+                {
+                    "op": "add_item",
+                    "slot_date": "2026-12-14",
+                    "slot_code": "gouter",
+                    "item": {
+                        "item_type": "recipe",
+                        "recipe_uuid": "recipe-1",
+                        "headcount": 99,
+                        "member_ids": ["not-from-slot"],
+                    },
+                }
+            ]
+        }
+    }
+    before = {
+        "slots": [
+            {
+                "date": "2026-12-14",
+                "slot_code": "gouter",
+                "headcount": 4,
+                "member_ids": ["member-1", "member-2", "member-3", "member-4"],
+            }
+        ]
+    }
+
+    normalized = normalize_mutation_arguments(
+        "planning_patch_meal_plan_slots",
+        before,
+        arguments,
+    )
+    item = normalized["payload"]["operations"][0]["item"]
+
+    assert item["headcount"] == 4
+    assert item["member_ids"] == ["member-1", "member-2", "member-3", "member-4"]
+    assert validate_mutation_target(
+        "planning_patch_meal_plan_slots",
+        before,
+        normalized,
+    ) == []
+
+
+def test_planning_recipe_is_refused_when_slot_has_nobody() -> None:
+    arguments: dict[str, Any] = {
+        "uuid": "plan-1",
+        "payload": {
+            "operations": [
+                {
+                    "op": "add_item",
+                    "slot_date": "2026-12-14",
+                    "slot_code": "gouter",
+                    "item": {
+                        "item_type": "recipe",
+                        "recipe_uuid": "recipe-1",
+                        "recipe_snapshot": {"title": "madeleine"},
+                        "headcount": 8,
+                    },
+                }
+            ]
+        },
+    }
+    before = {
+        "slots": [
+            {
+                "date": "2026-12-14",
+                "slot_code": "gouter",
+                "headcount": None,
+                "member_ids": [],
+            }
+        ]
+    }
+
+    normalized = normalize_mutation_arguments(
+        "planning_patch_meal_plan_slots", before, arguments
+    )
+    item = normalized["payload"]["operations"][0]["item"]
+
+    assert "headcount" not in item
+    assert item["member_ids"] == []
+    assert validate_mutation_target(
+        "planning_patch_meal_plan_slots", before, normalized
+    ) == [
+        "arguments.payload.operations[0].item.headcount: "
+        "aucun convive présent sur le créneau"
+    ]
+    assert planning_no_attendees_message(
+        "planning_patch_meal_plan_slots", before, normalized
+    ) == (
+        "Je ne peux pas ajouter « Madeleine » au goûter du 14 décembre : "
+        "personne ne sera là sur ce créneau."
+    )
+
+
+@pytest.mark.asyncio
+async def test_empty_slot_returns_natural_refusal_without_proposal() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.extend(
+        [
+            ToolDefinition(name="planning_get_meal_plan", input_schema={}),
+            ToolDefinition(name="planning_patch_meal_plan_slots", input_schema={}),
+        ]
+    )
+    gateway.state["plan-1"] = {
+        "uuid": "plan-1",
+        "version": 2,
+        "slots": [
+            {
+                "date": "2026-12-14",
+                "slot_code": "gouter",
+                "headcount": None,
+                "member_ids": [],
+            }
+        ],
+    }
+    call = ToolCall(
+        name="planning_patch_meal_plan_slots",
+        arguments={
+            "uuid": "plan-1",
+            "expected_version": 2,
+            "payload": {
+                "operations": [
+                    {
+                        "op": "add_item",
+                        "slot_date": "2026-12-14",
+                        "slot_code": "gouter",
+                        "item": {
+                            "item_type": "recipe",
+                            "recipe_uuid": "recipe-1",
+                            "recipe_snapshot": {"title": "madeleine"},
+                            "headcount": 8,
+                        },
+                    }
+                ]
+            },
+        },
+    )
+    model = FakeModel(AssistantDecision(message="Je l'ajoute ?", write_call=call))
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Ajoute des madeleines au goûter demain pour 8",
+            context(),
+        )
+    )
+
+    assert not any(event.event == "proposal" for event in events)
+    assert gateway.calls == [("planning_get_meal_plan", {"uuid": "plan-1"})]
+    text = "".join(
+        event.data["text"] for event in events if event.event == "text_delta"
+    )
+    assert text == (
+        "Je ne peux pas ajouter « Madeleine » au goûter du 14 décembre : "
+        "personne ne sera là sur ce créneau."
+    )
+    assert "combien" not in text.casefold()
 
 
 @pytest.mark.asyncio
@@ -306,6 +754,26 @@ async def test_misplaced_allowed_mutation_becomes_proposal_not_execution() -> No
     events = await collect(service.stream_turn(session.uuid, "Crée", context()))
     assert any(item.event == "proposal" for item in events)
     assert gateway.calls == []
+
+
+@pytest.mark.asyncio
+async def test_misplaced_read_is_executed_as_read_not_rejected_as_mutation() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    model = FakeModel(
+        AssistantDecision(
+            message="Je consulte.",
+            write_call=ToolCall(name="recipe_list_recipes", arguments={}),
+        ),
+        AssistantDecision(message="J'ai trouvé Cookies."),
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(service.stream_turn(session.uuid, "Trouve Cookies", context()))
+
+    assert gateway.calls == [("recipe_list_recipes", {})]
+    assert not any(item.event == "proposal" for item in events)
 
 
 def test_compaction_and_uuid_detection_remove_embedded_binary() -> None:

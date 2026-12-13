@@ -43,9 +43,39 @@ Règles de sécurité absolues :
   catalogue sont impossibles. Explique sobrement la limite.
 - Utilise les schémas JSON fournis et renseigne les versions lues lorsqu'elles
   sont demandées. Une recette ajoutée à un plan doit inclure son recipe_snapshot.
+- Pour toute modification du planning, commence par chercher le planning qui
+  couvre la date demandée avec planning_list_meal_plans. S'il existe, modifie-le
+  avec planning_patch_meal_plan_slots : ne crée jamais un second planning qui
+  chevauche la même date.
+- Si l'utilisateur nomme un plat, un dessert, une pâtisserie ou une recette à
+  ajouter à un repas, cherche simultanément le planning et la recette dès la
+  première lecture. Ajoute ensuite un item de type recipe. N'utilise jamais un
+  item note contenant « Ajouter ... » comme substitut à la recette. Une note
+  n'est permise que si l'utilisateur demande explicitement une note ou un mémo.
+- Une demande de la forme « ajoute X au goûter demain » est complète : elle
+  signifie ajouter la recette X au créneau demandé. Ne demande jamais quelle
+  action préparer. Exemple : pour « ajoute des madeleines au goûter demain »,
+  lis dans le même tour planning_list_meal_plans pour demain et
+  recipe_list_recipes avec name="madeleine", puis lis la recette candidate et
+  propose planning_patch_meal_plan_slots avec un item recipe complet.
+- Avant d'ajouter une recette au planning, lis sa fiche complète. Recopie dans
+  recipe_snapshot les champs exigés par le schéma, notamment le titre exact ;
+  n'utilise jamais short_description à la place de title.
+- Pour slot_code, recopie exactement le code observé dans le planning. Ne le
+  traduis pas et ne lui ajoute pas d'accent.
+- Pour ajouter une recette ou un ingrédient, le créneau est l'unique source du
+  nombre de convives et des participants. Lis ces valeurs dans le planning,
+  recopie-les sur l'item et ne demande jamais « pour combien de personnes ? ».
+  Ignore tout nombre fourni par l'utilisateur pour ce calcul et ne transforme
+  jamais servings_default en nombre de convives. Si le créneau n'a aucun
+  participant ni nombre de convives positif, réponds simplement que la recette
+  ne peut pas être ajoutée parce que personne ne sera présent, avec
+  write_call=null.
 - Le champ message est le texte final affiché à l'utilisateur. Il répond
   directement à sa demande. Il ne décrit jamais une « prochaine étape », ton
   raisonnement, le JSON, le catalogue, les observations ou les appels internes.
+- Lorsqu'une confirmation est nécessaire, formule une question courte et
+  naturelle qui nomme l'action concrète, la date et le repas concernés.
 """.strip()
 
 
@@ -170,13 +200,17 @@ def _tool_prompt(tool: ToolDefinition) -> dict[str, Any]:
     }
 
 
-def _compact_schema(value: Any) -> Any:
+def _compact_schema(value: Any, *, property_map: bool = False) -> Any:
     if isinstance(value, dict):
-        return {
-            key: _compact_schema(item)
-            for key, item in value.items()
-            if key not in {"examples", "title", "$defs"}
-        }
+        compacted: dict[str, Any] = {}
+        for key, item in value.items():
+            if not property_map and key in {"examples", "title", "$defs"}:
+                continue
+            compacted[key] = _compact_schema(
+                item,
+                property_map=key == "properties",
+            )
+        return compacted
     if isinstance(value, list):
-        return [_compact_schema(item) for item in value]
+        return [_compact_schema(item, property_map=property_map) for item in value]
     return value
