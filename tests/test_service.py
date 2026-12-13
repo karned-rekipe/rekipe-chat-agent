@@ -8,6 +8,7 @@ import pytest
 
 from adapters.output.repository import MemoryConversationRepository
 from application.service import (
+    ChatLimits,
     ChatService,
     RequestContext,
     compact_value,
@@ -48,6 +49,7 @@ class FakeGateway:
         self.fail: set[str] = set()
         self.tools = [
             ToolDefinition(name="recipe_get_profile", input_schema={}),
+            ToolDefinition(name="recipe_get_recipe", input_schema={}),
             ToolDefinition(name="recipe_list_recipes", input_schema={}),
             ToolDefinition(name="shopping_create_shopping_list", input_schema={}),
             ToolDefinition(name="shopping_get_shopping_list", input_schema={}),
@@ -66,6 +68,8 @@ class FakeGateway:
             raise RuntimeError("unknown downstream outcome")
         if name == "recipe_list_recipes":
             return [{"uuid": "recipe-1", "name": "Cookies"}]
+        if name == "recipe_get_recipe":
+            return deepcopy(self.state.get(str(arguments["uuid"])))
         if name == "shopping_get_shopping_list":
             return deepcopy(self.state.get(str(arguments["uuid"])))
         if name == "planning_get_meal_plan":
@@ -166,7 +170,9 @@ def test_model_history_ignores_user_headcount_for_planning_action() -> None:
     sanitized = model_history(history)
 
     assert sanitized[0].content == history[0].content
-    assert sanitized[1].content == "Le nombre de personnes vient du créneau du planning."
+    assert (
+        sanitized[1].content == "Le nombre de personnes vient du créneau du planning."
+    )
     assert sanitized[2].content == "Utilise les participants inscrits sur le créneau."
     assert sanitized[3].content == (
         "Finalement, ajoute-les pour les participants inscrits sur le créneau"
@@ -179,8 +185,15 @@ def test_model_history_ignores_user_headcount_for_planning_action() -> None:
     ]
     assert needs_planning_action_completion(
         AssistantDecision(
+            message=("Il me manque le snapshot complet. Je peux continuer si tu veux.")
+        ),
+        history,
+    )
+    assert needs_planning_action_completion(
+        AssistantDecision(
             message=(
-                "Il me manque le snapshot complet. Je peux continuer si tu veux."
+                "Le créneau demandé n’a pas été trouvé dans le planning lu. "
+                "Je ne peux donc pas proposer la modification."
             )
         ),
         history,
@@ -199,9 +212,7 @@ def test_planning_headcount_questions_are_not_returned_to_the_user() -> None:
     )
     assert needs_slot_attendance_lookup(
         AssistantDecision(
-            message=(
-                "Le créneau ne peut accueillir qu’un maximum de 20 convives."
-            )
+            message=("Le créneau ne peut accueillir qu’un maximum de 20 convives.")
         ),
         [
             ChatMessage(
@@ -265,6 +276,42 @@ async def test_read_turn_executes_only_allowlisted_read() -> None:
     assert gateway.calls == [("recipe_list_recipes", {})]
     stored = await service.get_session(session.uuid, context())
     assert stored.messages[-1].content == "J'ai trouvé Cookies."
+
+
+@pytest.mark.asyncio
+async def test_exhausted_turn_has_a_natural_non_technical_message() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    model = FakeModel(
+        AssistantDecision(
+            message="Je consulte.",
+            read_calls=[ToolCall(name="recipe_list_recipes", arguments={})],
+        )
+    )
+    service = ChatService(
+        repository,
+        gateway,
+        model,
+        limits=ChatLimits(reasoning_rounds=1),
+    )
+    session = await service.create_session(context())
+
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Ajoute une salade César demain midi",
+            context(),
+        )
+    )
+
+    text = "".join(
+        event.data["text"] for event in events if event.event == "text_delta"
+    )
+    assert text == (
+        "Je n’ai pas réussi à préparer cette action. Je n’ai rien modifié dans "
+        "Rekipe. Réessaie en indiquant la recette et le créneau."
+    )
+    assert "lecture" not in text.casefold()
 
 
 @pytest.mark.asyncio
@@ -358,7 +405,9 @@ async def test_invalid_write_arguments_are_corrected_before_proposal() -> None:
     service = ChatService(repository, gateway, model)
     session = await service.create_session(context())
 
-    events = await collect(service.stream_turn(session.uuid, "Ajoute Madeleine", context()))
+    events = await collect(
+        service.stream_turn(session.uuid, "Ajoute Madeleine", context())
+    )
 
     proposals = [item for item in events if item.event == "proposal"]
     assert len(proposals) == 1
@@ -409,15 +458,15 @@ def test_planning_slot_code_is_canonicalized_from_current_plan() -> None:
                 {
                     "op": "add",
                     "slot_date": "2026-12-14",
-                    "slot_code": "goûter",
+                    "slot_code": "midi",
                     "item": {"item_type": "recipe"},
                 }
             ]
         },
     }
-    before = {
+    before: dict[str, Any] = {
         "slots": [
-            {"date": "2026-12-14", "slot_code": "gouter"},
+            {"date": "2026-12-14", "slot_code": "lunch"},
             {"date": "2026-12-14", "slot_code": "dinner"},
         ]
     }
@@ -428,7 +477,156 @@ def test_planning_slot_code_is_canonicalized_from_current_plan() -> None:
         arguments,
     )
 
-    assert normalized["payload"]["operations"][0]["slot_code"] == "gouter"
+    operation = normalized["payload"]["operations"][0]
+    assert operation["op"] == "add_item"
+    assert operation["slot_code"] == "lunch"
+
+
+@pytest.mark.asyncio
+async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.extend(
+        [
+            ToolDefinition(name="planning_get_meal_plan", input_schema={}),
+            ToolDefinition(
+                name="planning_patch_meal_plan_slots",
+                input_schema={
+                    "type": "object",
+                    "required": ["uuid", "payload"],
+                    "properties": {
+                        "uuid": {"type": "string"},
+                        "expected_version": {"type": "integer"},
+                        "payload": {
+                            "type": "object",
+                            "required": ["operations"],
+                            "properties": {
+                                "operations": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "required": [
+                                            "op",
+                                            "slot_date",
+                                            "slot_code",
+                                            "item",
+                                        ],
+                                        "properties": {
+                                            "op": {"enum": ["add_item"]},
+                                            "slot_date": {"type": "string"},
+                                            "slot_code": {"enum": ["lunch"]},
+                                            "item": {
+                                                "type": "object",
+                                                "required": [
+                                                    "item_type",
+                                                    "recipe_uuid",
+                                                    "recipe_snapshot",
+                                                    "headcount",
+                                                    "member_ids",
+                                                ],
+                                                "properties": {
+                                                    "item_type": {"enum": ["recipe"]},
+                                                    "recipe_uuid": {"type": "string"},
+                                                    "recipe_snapshot": {
+                                                        "type": "object",
+                                                        "required": [
+                                                            "recipe_uuid",
+                                                            "title",
+                                                            "servings_default",
+                                                            "snapshot_taken_at",
+                                                        ],
+                                                    },
+                                                    "headcount": {"type": "integer"},
+                                                    "member_ids": {"type": "array"},
+                                                },
+                                            },
+                                        },
+                                    },
+                                }
+                            },
+                        },
+                    },
+                },
+            ),
+        ]
+    )
+    recipe_uuid = "4960adce-9421-596a-8934-fb6dbf44cc7c"
+    gateway.state["plan-1"] = {
+        "uuid": "plan-1",
+        "version": 211,
+        "slots": [
+            {
+                "date": "2026-12-14",
+                "slot_code": "lunch",
+                "headcount": 2,
+                "member_ids": ["member-1", "member-2"],
+            }
+        ],
+    }
+    gateway.state[recipe_uuid] = {
+        "uuid": recipe_uuid,
+        "name": "Salade César",
+        "description": "Une salade complète.",
+        "servings": 4,
+        "version": 3,
+        "ingredients": [],
+    }
+    model = FakeModel(
+        AssistantDecision(
+            message="Je l'ajoute ?",
+            write_call=ToolCall(
+                name="planning_patch_meal_plan_slots",
+                arguments={
+                    "uuid": "plan-1",
+                    "payload": {
+                        "operations": [
+                            {
+                                "op": "add",
+                                "slot_date": "2026-12-14",
+                                "slot_code": "midi",
+                                "item": {
+                                    "item_type": "recipe",
+                                    "recipe_uuid": recipe_uuid,
+                                    "recipe_snapshot": {"title": "Salade César"},
+                                },
+                            }
+                        ]
+                    },
+                },
+            ),
+        )
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Ajoute une salade César demain midi",
+            context(),
+        )
+    )
+
+    proposal_data = next(
+        event.data["proposal"] for event in events if event.event == "proposal"
+    )
+    operation = proposal_data["tool"]["arguments"]["payload"]["operations"][0]
+    assert operation["op"] == "add_item"
+    assert operation["slot_code"] == "lunch"
+    assert operation["item"]["headcount"] == 2
+    assert operation["item"]["member_ids"] == ["member-1", "member-2"]
+    assert operation["item"]["recipe_snapshot"]["title"] == "Salade César"
+    assert operation["item"]["recipe_snapshot"]["servings_default"] == 4
+    assert gateway.calls == [
+        ("planning_get_meal_plan", {"uuid": "plan-1"}),
+        ("recipe_get_recipe", {"uuid": recipe_uuid}),
+    ]
+    text = "".join(
+        event.data["text"] for event in events if event.event == "text_delta"
+    )
+    assert text == (
+        "J’ajoute « Salade césar » au déjeuner du 14 décembre pour 2 personnes ?"
+    )
 
 
 def test_planning_action_note_cannot_replace_a_recipe() -> None:
@@ -475,7 +673,7 @@ def test_planning_recipe_uses_only_slot_attendance() -> None:
                     },
                 }
             ]
-        }
+        },
     }
     before = {
         "slots": [
@@ -497,11 +695,14 @@ def test_planning_recipe_uses_only_slot_attendance() -> None:
 
     assert item["headcount"] == 4
     assert item["member_ids"] == ["member-1", "member-2", "member-3", "member-4"]
-    assert validate_mutation_target(
-        "planning_patch_meal_plan_slots",
-        before,
-        normalized,
-    ) == []
+    assert (
+        validate_mutation_target(
+            "planning_patch_meal_plan_slots",
+            before,
+            normalized,
+        )
+        == []
+    )
 
 
 def test_planning_recipe_is_refused_when_slot_has_nobody() -> None:
@@ -523,7 +724,7 @@ def test_planning_recipe_is_refused_when_slot_has_nobody() -> None:
             ]
         },
     }
-    before = {
+    before: dict[str, Any] = {
         "slots": [
             {
                 "date": "2026-12-14",
@@ -770,7 +971,9 @@ async def test_misplaced_read_is_executed_as_read_not_rejected_as_mutation() -> 
     service = ChatService(repository, gateway, model)
     session = await service.create_session(context())
 
-    events = await collect(service.stream_turn(session.uuid, "Trouve Cookies", context()))
+    events = await collect(
+        service.stream_turn(session.uuid, "Trouve Cookies", context())
+    )
 
     assert gateway.calls == [("recipe_list_recipes", {})]
     assert not any(item.event == "proposal" for item in events)

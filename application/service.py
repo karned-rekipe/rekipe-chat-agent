@@ -76,6 +76,26 @@ _SLOT_LABELS = {
     "dinner": "dîner",
 }
 
+_SLOT_CODE_ALIASES = {
+    "breakfast": "breakfast",
+    "petit dejeuner": "breakfast",
+    "lunch": "lunch",
+    "midi": "lunch",
+    "dejeuner": "lunch",
+    "gouter": "gouter",
+    "quatre heures": "gouter",
+    "collation": "gouter",
+    "dinner": "dinner",
+    "soir": "dinner",
+    "diner": "dinner",
+}
+
+_PLANNING_OPERATION_ALIASES = {
+    "add": "add_item",
+    "ajoute": "add_item",
+    "ajouter": "add_item",
+}
+
 _ACTION_MARKERS = (
     "ajoute",
     "ajouter",
@@ -291,15 +311,17 @@ class ChatService:
                 yield event
             return
 
-        fallback = "Je n'ai pas pu terminer cette demande avec les lectures autorisées."
+        fallback = (
+            "Je n’ai pas réussi à préparer cette action. "
+            "Je n’ai rien modifié dans Rekipe. Réessaie en indiquant la recette "
+            "et le créneau."
+        )
         session.messages.append(
             ChatMessage(role=MessageRole.ASSISTANT, content=fallback)
         )
         self._touch_session(session)
         await self._repository.save_session(session)
-        yield self._event(
-            "text_delta", session_id, turn_id, context, text=fallback
-        )
+        yield self._event("text_delta", session_id, turn_id, context, text=fallback)
         yield self._event("completed", session_id, turn_id, context)
 
     async def _execute_reads(
@@ -339,16 +361,23 @@ class ChatService:
             return None
         if mutation_spec(call.name) is None:
             raise ToolNotAllowedError(f"Mutation MCP non autorisée: {call.name}")
-        errors = [
-            *validate_tool_arguments(call, catalog),
-            *validate_mutation_semantics(call),
-        ]
-        if errors:
-            raise _ProposalCorrectionNeeded(errors, status="invalid_arguments")
+        if call.name != "planning_patch_meal_plan_slots":
+            errors = [
+                *validate_tool_arguments(call, catalog),
+                *validate_mutation_semantics(call),
+            ]
+            if errors:
+                raise _ProposalCorrectionNeeded(errors, status="invalid_arguments")
+        elif not isinstance(call.arguments.get("uuid"), str):
+            raise _ProposalCorrectionNeeded(
+                ["arguments.uuid: identifiant du planning obligatoire"],
+                status="invalid_arguments",
+            )
         return await self._prepare_proposal(
             session=session,
             turn_id=turn_id,
             call=call,
+            catalog=catalog,
             context=context,
         )
 
@@ -376,9 +405,7 @@ class ChatService:
         self._touch_session(session)
         await self._repository.save_session(session)
         async for delta in self._model.stream_text(content):
-            yield self._event(
-                "text_delta", session_id, turn_id, context, text=delta
-            )
+            yield self._event("text_delta", session_id, turn_id, context, text=delta)
         if proposal is not None:
             yield self._event(
                 "proposal",
@@ -572,6 +599,7 @@ class ChatService:
         session: ChatSession,
         turn_id: str,
         call: ToolCall,
+        catalog: list[ToolDefinition],
         context: RequestContext,
     ) -> MutationProposal:
         spec = mutation_spec(call.name)
@@ -593,13 +621,27 @@ class ChatService:
                     call.name, before, arguments
                 ),
             )
+        await self._refresh_planning_recipe_snapshots(
+            call.name,
+            arguments,
+            context.forwarded_headers,
+        )
+        normalized_call = ToolCall(name=call.name, arguments=arguments)
+        argument_errors = [
+            *validate_tool_arguments(normalized_call, catalog),
+            *validate_mutation_semantics(normalized_call),
+        ]
+        if argument_errors:
+            raise _ProposalCorrectionNeeded(
+                argument_errors,
+                status="invalid_arguments",
+            )
         expected_versions: dict[str, int] = {}
         if spec.expected_version_argument and isinstance(before, dict):
             version = before.get("version")
             if isinstance(version, int):
                 arguments[spec.expected_version_argument] = version
                 expected_versions[str(_target_value(spec, arguments))] = version
-        normalized_call = ToolCall(name=call.name, arguments=arguments)
         after = project_after(call.name, before, arguments)
         warnings = [spec.warning] if spec.warning else []
         target = {
@@ -635,6 +677,28 @@ class ChatService:
             purge_at=now + self._limits.audit_ttl,
         )
         return await self._repository.save_proposal(proposal)
+
+    async def _refresh_planning_recipe_snapshots(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        headers: Mapping[str, str],
+    ) -> None:
+        if name != "planning_patch_meal_plan_slots":
+            return
+        for item in _planning_recipe_items(arguments):
+            recipe_uuid = item.get("recipe_uuid")
+            if not isinstance(recipe_uuid, str) or not recipe_uuid:
+                continue
+            recipe = compact_value(
+                await self._gateway.call_tool(
+                    "recipe_get_recipe",
+                    {"uuid": recipe_uuid},
+                    headers,
+                )
+            )
+            if isinstance(recipe, Mapping):
+                item["recipe_snapshot"] = _recipe_snapshot(recipe, recipe_uuid)
 
     async def _read_target(
         self,
@@ -681,7 +745,11 @@ class ChatService:
         session.messages = session.messages[-self._limits.message_limit :]
         if session.title == "Nouvelle conversation":
             first = next(
-                (item.content for item in session.messages if item.role is MessageRole.USER),
+                (
+                    item.content
+                    for item in session.messages
+                    if item.role is MessageRole.USER
+                ),
                 None,
             )
             if first:
@@ -876,7 +944,15 @@ def needs_planning_action_completion(
     message = _normalized_text(decision.message)
     stalled = _contains_marker(
         message,
-        ("snapshot", "preparation", "si tu veux", "il me manque", "attendre"),
+        (
+            "snapshot",
+            "preparation",
+            "si tu veux",
+            "il me manque",
+            "attendre",
+            "creneau demande",
+            "creneau n a pas ete trouve",
+        ),
     )
     return planning_action and stalled
 
@@ -970,7 +1046,11 @@ def _planning_aware_message(message: ChatMessage) -> ChatMessage:
         "combien" in normalized and "personne" in normalized
     ):
         content = "Le nombre de personnes vient du créneau du planning."
-    return message if content == message.content else message.model_copy(update={"content": content})
+    return (
+        message
+        if content == message.content
+        else message.model_copy(update={"content": content})
+    )
 
 
 def _contains_marker(value: str, markers: tuple[str, ...]) -> bool:
@@ -998,10 +1078,7 @@ def proposal_confirmation_message(call: ToolCall) -> str:
                         if isinstance(headcount, int) and headcount > 0
                         else ""
                     )
-                    return (
-                        f"J’ajoute {subject} au {slot} du {planned_date}"
-                        f"{people} ?"
-                    )
+                    return f"J’ajoute {subject} au {slot} du {planned_date}{people} ?"
     labels = {
         "recipe_create_recipe": "cette recette",
         "recipe_update_recipe": "cette modification de recette",
@@ -1063,7 +1140,9 @@ def validate_tool_arguments(
     definition = next((item for item in catalog if item.name == call.name), None)
     if definition is None:
         return [f"outil absent du catalogue: {call.name}"]
-    return _json_schema_errors(definition.input_schema, call.arguments, path="arguments")
+    return _json_schema_errors(
+        definition.input_schema, call.arguments, path="arguments"
+    )
 
 
 def validate_mutation_semantics(call: ToolCall) -> list[str]:
@@ -1307,6 +1386,13 @@ def _normalize_planning_operation(
 ) -> None:
     if not isinstance(operation, dict):
         return
+    operation_name = operation.get("op")
+    if isinstance(operation_name, str):
+        normalized_name = " ".join(_normalized_text(operation_name).split())
+        operation["op"] = _PLANNING_OPERATION_ALIASES.get(
+            normalized_name,
+            operation_name,
+        )
     slot_date = operation.get("slot_date")
     slot_code = operation.get("slot_code")
     if not isinstance(slot_date, str) or not isinstance(slot_code, str):
@@ -1398,10 +1484,135 @@ def _operation_no_attendees_message(
 
 
 def _normalized_slot_code(value: str) -> str:
+    alias_key = " ".join(_normalized_text(value).split())
+    alias = _SLOT_CODE_ALIASES.get(alias_key)
+    if alias is not None:
+        return alias
     decomposed = unicodedata.normalize("NFD", value)
     without_accents = "".join(
-        character
-        for character in decomposed
-        if not unicodedata.combining(character)
+        character for character in decomposed if not unicodedata.combining(character)
     )
     return without_accents.casefold()
+
+
+def _planning_recipe_items(arguments: Mapping[str, Any]) -> list[dict[str, Any]]:
+    payload = arguments.get("payload")
+    operations = payload.get("operations") if isinstance(payload, Mapping) else None
+    if not isinstance(operations, list):
+        return []
+    return [
+        item
+        for operation in operations
+        if isinstance(operation, Mapping) and operation.get("op") == "add_item"
+        if isinstance((item := operation.get("item")), dict)
+        and item.get("item_type") == "recipe"
+    ]
+
+
+def _recipe_snapshot(recipe: Mapping[str, Any], recipe_uuid: str) -> dict[str, Any]:
+    description = recipe.get("description")
+    version = recipe.get("version")
+    servings = recipe.get("servings")
+    return {
+        "recipe_uuid": str(recipe.get("uuid") or recipe_uuid),
+        "title": str(recipe.get("name") or "Recette"),
+        "short_description": (
+            description[:200] if isinstance(description, str) and description else None
+        ),
+        "servings_default": (
+            servings
+            if isinstance(servings, int)
+            and not isinstance(servings, bool)
+            and servings > 0
+            else 1
+        ),
+        "total_duration_min": _recipe_total_duration(recipe),
+        "ingredients": _recipe_snapshot_ingredients(recipe),
+        "snapshot_taken_at": utc_now().isoformat(),
+        "recipe_version": (
+            version
+            if isinstance(version, int) and not isinstance(version, bool)
+            else None
+        ),
+    }
+
+
+def _recipe_total_duration(recipe: Mapping[str, Any]) -> int | None:
+    steps = recipe.get("steps")
+    if not isinstance(steps, list):
+        return None
+    durations = [
+        value
+        for step in steps
+        if isinstance(step, Mapping)
+        and isinstance((value := step.get("total_time")), int)
+        and not isinstance(value, bool)
+    ]
+    return sum(durations) if durations else None
+
+
+def _recipe_snapshot_ingredients(recipe: Mapping[str, Any]) -> list[dict[str, Any]]:
+    ingredients = recipe.get("ingredients")
+    if not isinstance(ingredients, list):
+        return []
+    return [
+        snapshot
+        for ingredient in ingredients
+        if isinstance(ingredient, Mapping)
+        if (snapshot := _recipe_snapshot_ingredient(ingredient)) is not None
+    ]
+
+
+def _recipe_snapshot_ingredient(
+    ingredient: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    ingredient_uuid = ingredient.get("ingredient_uuid")
+    if not isinstance(ingredient_uuid, str) or not ingredient_uuid:
+        return None
+    quantity = ingredient.get("quantity")
+    green_score = ingredient.get("green_score")
+    return {
+        "ingredient_uuid": ingredient_uuid,
+        "name": str(ingredient.get("name") or ""),
+        "quantity": (
+            float(quantity)
+            if isinstance(quantity, (int, float)) and not isinstance(quantity, bool)
+            else None
+        ),
+        "unit": _optional_text(ingredient.get("unit")),
+        "season_months": _positive_season_months(ingredient.get("season_months")),
+        "green_score": (
+            int(green_score)
+            if isinstance(green_score, (int, float))
+            and not isinstance(green_score, bool)
+            else None
+        ),
+        "rayon": _named_text(ingredient.get("rayon")),
+        "group": _named_text(ingredient.get("group")),
+        "supplier_uuid": _optional_text(ingredient.get("main_supplier_uuid")),
+    }
+
+
+def _optional_text(value: Any) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
+def _named_text(value: Any) -> str | None:
+    if isinstance(value, Mapping):
+        value = value.get("name")
+    return _optional_text(value)
+
+
+def _positive_season_months(value: Any) -> list[int]:
+    if isinstance(value, Mapping):
+        return sorted(
+            int(month)
+            for month, score in value.items()
+            if isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and score > 0
+        )
+    if isinstance(value, list):
+        return [month for month in value if isinstance(month, int) and 1 <= month <= 12]
+    return []
