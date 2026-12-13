@@ -1,0 +1,23 @@
+from application.policy import (
+    DENIED_TOOL_FRAGMENTS,
+    READ_TOOL_ALLOWLIST,
+    is_read_allowed,
+    mutation_spec,
+)
+
+
+def test_policy_is_exact_and_destructive_tools_are_absent() -> None:
+    assert is_read_allowed("recipe_list_recipes")
+    assert not is_read_allowed("recipe_list_recipes_evil")
+    assert mutation_spec("shopping_create_shopping_list") is not None
+    assert mutation_spec("shopping_purge_all") is None
+    exposed = READ_TOOL_ALLOWLIST | {
+        "shopping_create_shopping_list",
+        "shopping_update_shopping_list",
+    }
+    assert not any(
+        fragment in name
+        for name in exposed
+        for fragment in {"delete", "purge"}
+    )
+    assert "purge" in DENIED_TOOL_FRAGMENTS

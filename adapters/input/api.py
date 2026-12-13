@@ -1,0 +1,244 @@
+"""FastAPI REST and SSE contract."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import Depends, FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from application.service import ChatService, RequestContext
+from domain.errors import (
+    ChatError,
+    ExecutionInDoubtError,
+    ForbiddenError,
+    NotFoundError,
+    ProposalConflictError,
+    ProposalExpiredError,
+)
+from domain.models import ChatEvent, ChatSession, MutationProposal
+from infrastructure.audit import AuditLogger
+from infrastructure.auth import RequestAuthenticator
+
+
+class MessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    content: str = Field(min_length=1, max_length=12_000)
+
+
+class ConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmation_digest: str = Field(min_length=64, max_length=64)
+
+
+def build_app(
+    service: ChatService,
+    authenticator: RequestAuthenticator,
+    *,
+    initialize: Callable[[], Any] | None = None,
+    close: Callable[[], Any] | None = None,
+    audit: AuditLogger | None = None,
+) -> FastAPI:
+    audit_logger = audit or AuditLogger()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if initialize is not None:
+            await initialize()
+        yield
+        if close is not None:
+            await close()
+
+    app = FastAPI(
+        title="Rekipe Chat Agent",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    def context(request: Request) -> RequestContext:
+        return authenticator.authenticate(request.headers)
+
+    @app.exception_handler(ChatError)
+    async def chat_error_handler(_request: Request, exc: ChatError) -> JSONResponse:
+        status = _status_for(exc)
+        return JSONResponse(
+            status_code=status,
+            content={"error": {"code": exc.code, "message": str(exc)}},
+        )
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/ready")
+    async def ready() -> dict[str, str]:
+        return {"status": "ready"}
+
+    @app.post("/v1/chat/sessions", response_model=ChatSession, status_code=201)
+    async def create_session(
+        ctx: RequestContext = Depends(context),
+    ) -> ChatSession:
+        session = await service.create_session(ctx)
+        audit_logger.record(
+            ctx,
+            action="session.create",
+            outcome="success",
+            session_id=session.uuid,
+        )
+        return session
+
+    @app.get("/v1/chat/sessions", response_model=list[ChatSession])
+    async def list_sessions(
+        limit: int = 20,
+        ctx: RequestContext = Depends(context),
+    ) -> list[ChatSession]:
+        return await service.list_sessions(ctx, limit=limit)
+
+    @app.get("/v1/chat/sessions/{session_id}", response_model=ChatSession)
+    async def get_session(
+        session_id: str,
+        ctx: RequestContext = Depends(context),
+    ) -> ChatSession:
+        return await service.get_session(session_id, ctx)
+
+    @app.post("/v1/chat/sessions/{session_id}/messages/stream")
+    async def stream_message(
+        session_id: str,
+        payload: MessageRequest,
+        ctx: RequestContext = Depends(context),
+    ) -> StreamingResponse:
+        async def events() -> AsyncIterator[str]:
+            outcome = "success"
+            model_usage: dict[str, int] = {}
+            try:
+                async for event in service.stream_turn(
+                    session_id, payload.content, ctx
+                ):
+                    if event.event == "completed":
+                        candidate = event.data.get("model_usage")
+                        if isinstance(candidate, dict):
+                            model_usage = {
+                                str(key): int(value)
+                                for key, value in candidate.items()
+                                if isinstance(value, int)
+                            }
+                    yield _sse(event)
+            except ChatError as exc:
+                outcome = exc.code
+                error = ChatEvent(
+                    event="error",
+                    session_id=session_id,
+                    turn_id="unknown",
+                    request_id=ctx.request_id,
+                    data={"code": exc.code, "message": str(exc)},
+                )
+                yield _sse(error)
+            except Exception:
+                outcome = "internal_error"
+                error = ChatEvent(
+                    event="error",
+                    session_id=session_id,
+                    turn_id="unknown",
+                    request_id=ctx.request_id,
+                    data={
+                        "code": "internal_error",
+                        "message": "Le tour conversationnel a échoué",
+                    },
+                )
+                yield _sse(error)
+            finally:
+                audit_logger.record(
+                    ctx,
+                    action="turn.stream",
+                    outcome=outcome,
+                    session_id=session_id,
+                    model_usage=model_usage,
+                )
+
+        return StreamingResponse(
+            events(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.get(
+        "/v1/chat/proposals/{proposal_id}", response_model=MutationProposal
+    )
+    async def get_proposal(
+        proposal_id: str,
+        ctx: RequestContext = Depends(context),
+    ) -> MutationProposal:
+        return await service.get_proposal(proposal_id, ctx)
+
+    @app.post(
+        "/v1/chat/proposals/{proposal_id}/confirm", response_model=MutationProposal
+    )
+    async def confirm_proposal(
+        proposal_id: str,
+        payload: ConfirmRequest,
+        ctx: RequestContext = Depends(context),
+    ) -> MutationProposal:
+        try:
+            proposal = await service.confirm_proposal(
+                proposal_id, payload.confirmation_digest, ctx
+            )
+        except ChatError as exc:
+            audit_logger.record(
+                ctx,
+                action="proposal.confirm",
+                outcome=exc.code,
+                proposal_id=proposal_id,
+            )
+            raise
+        audit_logger.record(
+            ctx,
+            action="proposal.confirm",
+            outcome=proposal.status.value,
+            session_id=proposal.session_id,
+            proposal_id=proposal.uuid,
+            tool=proposal.tool.name,
+        )
+        return proposal
+
+    @app.post(
+        "/v1/chat/proposals/{proposal_id}/cancel", response_model=MutationProposal
+    )
+    async def cancel_proposal(
+        proposal_id: str,
+        ctx: RequestContext = Depends(context),
+    ) -> MutationProposal:
+        proposal = await service.cancel_proposal(proposal_id, ctx)
+        audit_logger.record(
+            ctx,
+            action="proposal.cancel",
+            outcome=proposal.status.value,
+            session_id=proposal.session_id,
+            proposal_id=proposal.uuid,
+            tool=proposal.tool.name,
+        )
+        return proposal
+
+    return app
+
+
+def _sse(event: ChatEvent) -> str:
+    payload = event.model_dump_json()
+    return f"event: {event.event}\ndata: {payload}\n\n"
+
+
+def _status_for(exc: ChatError) -> int:
+    if isinstance(exc, ForbiddenError):
+        return 403
+    if isinstance(exc, NotFoundError):
+        return 404
+    if isinstance(exc, (ProposalConflictError, ProposalExpiredError)):
+        return 409
+    if isinstance(exc, ExecutionInDoubtError):
+        return 503
+    return 422

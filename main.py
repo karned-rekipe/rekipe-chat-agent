@@ -1,0 +1,37 @@
+"""Rekipe Chat Agent API entrypoint."""
+
+from __future__ import annotations
+
+import logging
+
+import uvicorn
+
+from adapters.input.api import build_app
+from adapters.output.mcp_gateway import FastMCPGatewayAdapter
+from adapters.output.model import PydanticAIChatModel
+from adapters.output.repository import MongoConversationRepository
+from application.service import ChatService
+from infrastructure.auth import RequestAuthenticator
+from infrastructure.config import load_runtime_settings
+
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+
+settings = load_runtime_settings()
+repository = MongoConversationRepository(
+    settings.mongodb_url,
+    settings.mongodb_database,
+)
+gateway = FastMCPGatewayAdapter(
+    settings.gateway_url,
+    timeout_seconds=settings.gateway_timeout_seconds,
+)
+service = ChatService(repository, gateway, PydanticAIChatModel())
+app = build_app(
+    service,
+    RequestAuthenticator(settings),
+    initialize=repository.initialize,
+    close=repository.close,
+)
+
+if __name__ == "__main__":
+    uvicorn.run(app, host=settings.host, port=settings.port)
