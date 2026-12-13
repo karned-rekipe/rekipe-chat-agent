@@ -89,6 +89,7 @@ class FakeModel:
     def __init__(self, *decisions: AssistantDecision) -> None:
         self.decisions = list(decisions)
         self.seen_tool_names: list[str] = []
+        self.seen_histories: list[list[ChatMessage]] = []
 
     async def decide(
         self,
@@ -100,6 +101,7 @@ class FakeModel:
         assert history
         assert tools
         self.seen_tool_names = [tool.name for tool in tools]
+        self.seen_histories.append(list(history))
         return self.decisions.pop(0)
 
     async def stream_text(self, text: str) -> AsyncIterator[str]:
@@ -186,6 +188,53 @@ def test_model_history_ignores_user_headcount_for_planning_action() -> None:
     assert needs_planning_action_completion(
         AssistantDecision(
             message=("Il me manque le snapshot complet. Je peux continuer si tu veux.")
+        ),
+        history,
+    )
+
+
+def test_self_contained_planning_action_ignores_poisoned_history() -> None:
+    latest = ChatMessage(
+        role=MessageRole.USER,
+        content="Ajoute une salade César demain midi",
+    )
+    history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Ajoute une salade César demain midi",
+        ),
+        ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content=(
+                "Je n’ai pas réussi à préparer cette action. "
+                "Je n’ai rien modifié dans Rekipe."
+            ),
+        ),
+        ChatMessage(role=MessageRole.USER, content="Ajoute une purée demain soir"),
+        ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content="Aucune recette correspondante n’a été trouvée.",
+        ),
+        ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content="Il me manque les observations récentes des outils.",
+        ),
+        latest,
+    ]
+
+    assert model_history(history) == [latest]
+    assert needs_planning_action_completion(
+        AssistantDecision(
+            message=(
+                "Je ne peux pas déterminer la prochaine étape avec ce seul JSON, "
+                "car il me manque les observations récentes des outils."
+            )
+        ),
+        history,
+    )
+    assert not needs_planning_action_completion(
+        AssistantDecision(
+            message="Aucune recette active correspondante n’a été trouvée."
         ),
         history,
     )
@@ -489,6 +538,7 @@ async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -
     gateway.tools.extend(
         [
             ToolDefinition(name="planning_get_meal_plan", input_schema={}),
+            ToolDefinition(name="planning_list_meal_plans", input_schema={}),
             ToolDefinition(
                 name="planning_patch_meal_plan_slots",
                 input_schema={
@@ -571,33 +621,85 @@ async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -
         "version": 3,
         "ingredients": [],
     }
+    valid_call = ToolCall(
+        name="planning_patch_meal_plan_slots",
+        arguments={
+            "uuid": "plan-1",
+            "payload": {
+                "operations": [
+                    {
+                        "op": "add",
+                        "slot_date": "2026-12-14",
+                        "slot_code": "midi",
+                        "item": {
+                            "item_type": "recipe",
+                            "recipe_uuid": recipe_uuid,
+                            "recipe_snapshot": {"title": "Salade César"},
+                        },
+                    }
+                ]
+            },
+        },
+    )
     model = FakeModel(
         AssistantDecision(
-            message="Je l'ajoute ?",
+            message="Je consulte le planning.",
+            read_calls=[ToolCall(name="planning_list_meal_plans", arguments={})],
+        ),
+        AssistantDecision(
+            message="Je cherche la recette.",
+            read_calls=[ToolCall(name="recipe_list_recipes", arguments={})],
+        ),
+        AssistantDecision(
+            message="Il me manque l’instantané avant de préparer l’action."
+        ),
+        AssistantDecision(
+            message="Je lis la recette.",
+            read_calls=[
+                ToolCall(name="recipe_get_recipe", arguments={"uuid": recipe_uuid})
+            ],
+        ),
+        AssistantDecision(
+            message="Je propose l’ajout.",
             write_call=ToolCall(
                 name="planning_patch_meal_plan_slots",
-                arguments={
-                    "uuid": "plan-1",
-                    "payload": {
-                        "operations": [
-                            {
-                                "op": "add",
-                                "slot_date": "2026-12-14",
-                                "slot_code": "midi",
-                                "item": {
-                                    "item_type": "recipe",
-                                    "recipe_uuid": recipe_uuid,
-                                    "recipe_snapshot": {"title": "Salade César"},
-                                },
-                            }
-                        ]
-                    },
-                },
+                arguments=valid_call.arguments["payload"],
             ),
-        )
+        ),
+        AssistantDecision(
+            message=(
+                "Je ne peux pas déterminer la prochaine étape avec ce seul JSON, "
+                "car il me manque les observations récentes."
+            )
+        ),
+        AssistantDecision(
+            message="Je l'ajoute ?",
+            write_call=valid_call,
+        ),
     )
     service = ChatService(repository, gateway, model)
     session = await service.create_session(context())
+    session.messages.extend(
+        [
+            ChatMessage(
+                role=MessageRole.USER,
+                content="Ajoute une salade César demain midi",
+            ),
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=(
+                    "Je n’ai pas réussi à préparer cette action. "
+                    "Je n’ai rien modifié dans Rekipe."
+                ),
+            ),
+            ChatMessage(role=MessageRole.USER, content="Ajoute une purée demain soir"),
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content="Aucune recette correspondante n’a été trouvée.",
+            ),
+        ]
+    )
+    await repository.save_session(session)
 
     events = await collect(
         service.stream_turn(
@@ -618,9 +720,18 @@ async def test_planning_recipe_addition_is_repaired_into_executable_proposal() -
     assert operation["item"]["recipe_snapshot"]["title"] == "Salade César"
     assert operation["item"]["recipe_snapshot"]["servings_default"] == 4
     assert gateway.calls == [
+        ("planning_list_meal_plans", {}),
+        ("recipe_list_recipes", {}),
+        ("recipe_get_recipe", {"uuid": recipe_uuid}),
         ("planning_get_meal_plan", {"uuid": "plan-1"}),
         ("recipe_get_recipe", {"uuid": recipe_uuid}),
     ]
+    assert len(model.seen_histories) == 7
+    assert all(
+        [message.content for message in history]
+        == ["Ajoute une salade César demain midi"]
+        for history in model.seen_histories
+    )
     text = "".join(
         event.data["text"] for event in events if event.event == "text_delta"
     )

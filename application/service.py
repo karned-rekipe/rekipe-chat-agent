@@ -139,8 +139,10 @@ _CLARIFICATION_MARKERS = (
 _MEAL_PLANNING_MARKERS = (
     "petit dejeuner",
     "dejeuner",
+    "midi",
     "gouter",
     "diner",
+    "soir",
     "repas",
     "planning",
 )
@@ -165,7 +167,7 @@ class ChatLimits:
     proposal_ttl: timedelta = timedelta(minutes=15)
     audit_ttl: timedelta = timedelta(days=30)
     message_limit: int = 50
-    reasoning_rounds: int = 5
+    reasoning_rounds: int = 8
 
 
 class _ProposalCorrectionNeeded(Exception):
@@ -941,20 +943,13 @@ def needs_planning_action_completion(
     planning_action = _contains_marker(user_text, _ACTION_MARKERS) and _contains_marker(
         user_text, _MEAL_PLANNING_MARKERS
     )
+    if not planning_action:
+        return False
     message = _normalized_text(decision.message)
-    stalled = _contains_marker(
-        message,
-        (
-            "snapshot",
-            "preparation",
-            "si tu veux",
-            "il me manque",
-            "attendre",
-            "creneau demande",
-            "creneau n a pas ete trouve",
-        ),
+    recipe_not_found = "recette" in message and _contains_marker(
+        message, ("aucune recette", "recette introuvable", "recette non trouvee")
     )
-    return planning_action and stalled
+    return not recipe_not_found
 
 
 def decision_guidance(
@@ -1025,6 +1020,17 @@ def _recent_user_text(history: list[ChatMessage]) -> str:
 
 
 def model_history(history: list[ChatMessage]) -> list[ChatMessage]:
+    latest_user = next(
+        (item for item in reversed(history) if item.role is MessageRole.USER),
+        None,
+    )
+    if latest_user is not None:
+        latest_text = _normalized_text(latest_user.content)
+        self_contained_planning_action = _contains_marker(
+            latest_text, _ACTION_MARKERS
+        ) and _contains_marker(latest_text, _MEAL_PLANNING_MARKERS)
+        if self_contained_planning_action:
+            return [_planning_aware_message(latest_user)]
     user_text = _recent_user_text(history)
     planning_action = _contains_marker(user_text, _ACTION_MARKERS) and _contains_marker(
         user_text, _MEAL_PLANNING_MARKERS
