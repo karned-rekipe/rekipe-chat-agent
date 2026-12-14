@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import traceback
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request
@@ -68,9 +70,7 @@ def build_app(
         status = _status_for(exc)
         return JSONResponse(
             status_code=status,
-            content={
-                "error": {"code": exc.code, "message": _public_message(exc)}
-            },
+            content={"error": {"code": exc.code, "message": _public_message(exc)}},
         )
 
     @app.get("/health")
@@ -117,6 +117,7 @@ def build_app(
         async def events() -> AsyncIterator[str]:
             outcome = "success"
             model_usage: dict[str, int] = {}
+            failure_metadata: dict[str, str] = {}
             try:
                 async for event in service.stream_turn(
                     session_id, payload.content, ctx
@@ -140,8 +141,12 @@ def build_app(
                     data={"code": exc.code, "message": _public_message(exc)},
                 )
                 yield _sse(error)
-            except Exception:
+            except Exception as exc:
                 outcome = "internal_error"
+                failure_metadata = {
+                    "error_type": type(exc).__name__,
+                    "error_source": _safe_error_source(exc),
+                }
                 error = ChatEvent(
                     event="error",
                     session_id=session_id,
@@ -149,7 +154,7 @@ def build_app(
                     request_id=ctx.request_id,
                     data={
                         "code": "internal_error",
-                        "message": "Le tour conversationnel a échoué",
+                        "message": _internal_error_message(payload.content),
                     },
                 )
                 yield _sse(error)
@@ -160,6 +165,7 @@ def build_app(
                     outcome=outcome,
                     session_id=session_id,
                     model_usage=model_usage,
+                    **failure_metadata,
                 )
 
         return StreamingResponse(
@@ -171,9 +177,7 @@ def build_app(
             },
         )
 
-    @app.get(
-        "/v1/chat/proposals/{proposal_id}", response_model=MutationProposal
-    )
+    @app.get("/v1/chat/proposals/{proposal_id}", response_model=MutationProposal)
     async def get_proposal(
         proposal_id: str,
         ctx: RequestContext = Depends(context),
@@ -236,6 +240,40 @@ def _sse(event: ChatEvent) -> str:
     return f"event: {event.event}\ndata: {payload}\n\n"
 
 
+def _safe_error_source(exc: Exception) -> str:
+    """Return code location only, without exception text or business payloads."""
+
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "unknown"
+    frame = frames[-1]
+    return f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+
+
+def _internal_error_message(content: str) -> str:
+    normalized = content.casefold()
+    move_markers = (
+        "avance",
+        "décale",
+        "decale",
+        "déplace",
+        "deplace",
+        "passe",
+        "reporte",
+    )
+    if any(marker in normalized for marker in move_markers):
+        return (
+            "Je n’ai pas pu préparer ce déplacement à partir de la conversation "
+            "en cours. Rien n’a été modifié. Reprenez en précisant la recette, "
+            "le jour et le repas de départ, puis le jour et le repas d’arrivée."
+        )
+    return (
+        "Un problème a interrompu l’analyse avant qu’une action puisse être "
+        "préparée. Rien n’a été modifié. Reformulez en précisant l’élément "
+        "concerné et le résultat attendu."
+    )
+
+
 def _status_for(exc: ChatError) -> int:
     if isinstance(exc, ForbiddenError):
         return 403
@@ -269,7 +307,11 @@ def _public_message(exc: ChatError) -> str:
             "Relancez l’action pour utiliser les informations à jour."
         )
     if isinstance(exc, ProposalExpiredError):
-        return "Cette confirmation a expiré. Relancez votre demande."
+        return (
+            "Cette confirmation est restée en attente trop longtemps et a expiré. "
+            "Rien n’a été modifié. Redemandez l’action pour obtenir une nouvelle "
+            "confirmation."
+        )
     if isinstance(exc, NotFoundError):
         return "L’élément demandé n’a pas été trouvé."
     if isinstance(exc, ForbiddenError):

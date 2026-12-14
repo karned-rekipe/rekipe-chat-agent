@@ -35,6 +35,7 @@ from domain.errors import (
     ExecutionInDoubtError,
     NotFoundError,
     ProposalConflictError,
+    ProposalExpiredError,
     ToolNotAllowedError,
 )
 from domain.models import (
@@ -1745,6 +1746,39 @@ async def test_stale_target_requires_new_proposal_without_write() -> None:
     stored = await service.get_proposal(proposal.uuid, context())
     assert stored.status is ProposalStatus.STALE
     assert all(name != "shopping_update_shopping_list" for name, _ in gateway.calls)
+
+
+@pytest.mark.asyncio
+async def test_expired_proposal_stays_explicit_on_repeated_confirmation() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    model = FakeModel(
+        AssistantDecision(
+            message="Proposition.",
+            write_call=ToolCall(
+                name="shopping_create_shopping_list", arguments={"name": "Test"}
+            ),
+        )
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+    events = await collect(service.stream_turn(session.uuid, "Crée", context()))
+    proposal_id = next(
+        item.data["proposal"]["uuid"] for item in events if item.event == "proposal"
+    )
+    proposal = await service.get_proposal(proposal_id, context())
+    proposal.expires_at = utc_now() - timedelta(seconds=1)
+    await repository.save_proposal(proposal)
+
+    for _attempt in range(2):
+        with pytest.raises(ProposalExpiredError):
+            await service.confirm_proposal(
+                proposal.uuid, proposal.confirmation_digest, context()
+            )
+
+    stored = await service.get_proposal(proposal.uuid, context())
+    assert stored.status is ProposalStatus.EXPIRED
+    assert all(name != "shopping_create_shopping_list" for name, _ in gateway.calls)
 
 
 @pytest.mark.asyncio

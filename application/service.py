@@ -709,6 +709,8 @@ class ChatService:
             raise ExecutionInDoubtError(
                 "Le résultat de l'appel précédent est incertain; aucun retry automatique"
             )
+        if proposal.status is ProposalStatus.EXPIRED:
+            raise ProposalExpiredError("La proposition a expiré")
         if proposal.status is not ProposalStatus.PENDING:
             raise ProposalConflictError("Cette proposition n'est plus confirmable")
         if proposal.expires_at <= utc_now():
