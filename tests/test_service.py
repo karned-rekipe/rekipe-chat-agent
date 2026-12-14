@@ -436,6 +436,10 @@ def test_proposal_message_is_natural_and_never_uses_model_json() -> None:
         "pour 8 personnes."
     )
 
+    call.arguments["payload"]["operations"][0]["item"]["headcount"] = 1
+    assert proposal_confirmation_message(call).endswith("pour 1 personne ?")
+    assert proposal_applied_message(call).endswith("pour 1 personne.")
+
 
 def test_only_explicit_unique_recipe_addition_can_be_auto_applied() -> None:
     proposal = MutationProposal(
@@ -539,6 +543,35 @@ def test_model_history_preserves_a_numbered_recipe_choice() -> None:
     ]
 
     assert model_history(history)[-1].content == "2"
+
+
+def test_model_history_preserves_the_created_recipe_for_an_anaphoric_follow_up() -> (
+    None
+):
+    created = ChatMessage(
+        role=MessageRole.ASSISTANT,
+        content=(
+            "C’est fait : « Tarte tatin » a été créée avec l’IA et ajoutée à vos "
+            "recettes."
+        ),
+        proposal_id="proposal-create",
+    )
+    latest = ChatMessage(
+        role=MessageRole.USER,
+        content="Mets ça au menu de vendredi midi",
+    )
+    history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Crée cette recette https://example.test/tarte-tatin",
+        ),
+        created,
+        latest,
+    ]
+
+    sanitized = model_history(history)
+
+    assert sanitized == [created, latest]
 
 
 @pytest.mark.parametrize(
@@ -1113,6 +1146,103 @@ async def test_recipe_url_creation_is_proposed_confirmed_once_and_reread() -> No
         ),
         ("recipe_get_recipe", {"uuid": "recipe-created-1"}),
     ]
+    persisted = await repository.get_session(
+        session.uuid,
+        tenant_id=context().tenant_id,
+        user_id=context().user_id,
+    )
+    assert persisted is not None
+    applied_messages = [
+        message
+        for message in persisted.messages
+        if message.role is MessageRole.ASSISTANT
+        and message.proposal_id == proposal.uuid
+        and "a été créée avec l’IA" in message.content
+    ]
+    assert [message.content for message in applied_messages] == [
+        "C’est fait : « Tarte tatin » a été créée avec l’IA et ajoutée à vos recettes."
+    ]
+
+
+@pytest.mark.asyncio
+async def test_created_recipe_can_be_added_with_an_anaphoric_follow_up() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.extend(
+        [
+            ToolDefinition(name="planning_get_meal_calendar", input_schema={}),
+            ToolDefinition(name="planning_patch_calendar", input_schema={}),
+        ]
+    )
+    model = FakeModel()
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    creation_events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Crée cette recette https://example.test/tarte-tatin",
+            context(),
+        )
+    )
+    proposal_id = next(
+        item.data["proposal"]["uuid"]
+        for item in creation_events
+        if item.event == "proposal"
+    )
+    creation = await service.get_proposal(proposal_id, context())
+    await service.confirm_proposal(
+        creation.uuid,
+        creation.confirmation_digest,
+        context(),
+    )
+
+    target_date = (
+        date.today() + timedelta(days=(4 - date.today().weekday()) % 7)
+    ).isoformat()
+    gateway.state["recipe-created-1"].update(
+        description="Une tarte aux pommes renversée.",
+        servings=6,
+        ingredients=[{"name": "Pommes"}],
+    )
+    gateway.state["plan-1"] = {
+        "uuid": "plan-1",
+        "version": 1,
+        "slots": [
+            {
+                "date": target_date,
+                "slot_code": "lunch",
+                "headcount": 2,
+                "member_ids": ["member-1", "member-2"],
+                "items": [],
+            }
+        ],
+    }
+    gateway.calls.clear()
+
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Mets ça au menu de vendredi midi",
+            context(),
+        )
+    )
+
+    proposal = next(
+        item.data["proposal"] for item in events if item.event == "proposal"
+    )
+    assert proposal["status"] == "applied"
+    assert all(name != "recipe_list_recipes" for name, _arguments in gateway.calls)
+    assert ("recipe_get_recipe", {"uuid": "recipe-created-1"}) in gateway.calls
+    assert model.seen_histories == []
+    planned_items = gateway.state["plan-1"]["slots"][0]["items"]
+    assert len(planned_items) == 1
+    assert planned_items[0]["recipe_uuid"] == "recipe-created-1"
+    text = "".join(
+        event.data["text"] for event in events if event.event == "text_delta"
+    )
+    assert "Tarte tatin" in text
+    assert "déjeuner" in text
 
 
 @pytest.mark.asyncio

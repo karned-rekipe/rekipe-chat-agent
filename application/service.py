@@ -168,6 +168,16 @@ _PLANNING_TIME_MARKERS = (
     "dimanche",
 )
 
+_WEEKDAY_INDEX = {
+    "lundi": 0,
+    "mardi": 1,
+    "mercredi": 2,
+    "jeudi": 3,
+    "vendredi": 4,
+    "samedi": 5,
+    "dimanche": 6,
+}
+
 _PLANNING_MOVE_RANGE = re.compile(
     r"\b(?:de|du)\s+(?P<source>.+?)\s+(?:a|au|aux)\s+(?P<target>.+)$"
 )
@@ -455,6 +465,12 @@ class ChatService:
         recipe_creation = deterministic_recipe_creation_decision(session.messages)
         if recipe_creation is not None:
             return recipe_creation
+        created_recipe_followup = await self._created_recipe_followup_decision(
+            session,
+            observations,
+        )
+        if created_recipe_followup is not None:
+            return created_recipe_followup
         selected = deterministic_planning_selected_recipe_decision(
             session.messages,
             observations,
@@ -484,6 +500,71 @@ class ChatService:
             tools=catalog,
             observations=observations,
         )
+
+    async def _created_recipe_followup_decision(
+        self,
+        session: ChatSession,
+        observations: list[ToolObservation],
+    ) -> AssistantDecision | None:
+        request = _latest_user_planning_add_request(session.messages)
+        if request is None or not _planning_request_uses_previous_recipe(request):
+            return None
+        proposal = await self._latest_applied_recipe_creation(session)
+        if proposal is None:
+            return None
+        recipe_uuid = find_uuid(proposal.result)
+        target_date = _target_date_from_request(request)
+        if recipe_uuid is None or target_date is None:
+            return None
+
+        reads: list[ToolCall] = []
+        if _recipe_detail_by_uuid(observations, recipe_uuid) is None:
+            reads.append(
+                ToolCall(name="recipe_get_recipe", arguments={"uuid": recipe_uuid})
+            )
+        if not _calendar_observation_covers(observations, target_date):
+            reads.append(
+                ToolCall(
+                    name="planning_get_meal_calendar",
+                    arguments={"date_from": target_date, "date_to": target_date},
+                )
+            )
+        if reads:
+            name = _recipe_name_from_result(proposal.result)
+            label = f" « {name} »" if name else " la recette créée"
+            return AssistantDecision(
+                message=f"Je retrouve{label} et le créneau demandé.",
+                read_calls=reads,
+            )
+        return deterministic_planning_addition_decision(
+            session.messages,
+            observations,
+            request=request,
+            expected_recipe_uuid=recipe_uuid,
+        )
+
+    async def _latest_applied_recipe_creation(
+        self,
+        session: ChatSession,
+    ) -> MutationProposal | None:
+        seen: set[str] = set()
+        for message in reversed(session.messages):
+            proposal_id = message.proposal_id
+            if proposal_id is None or proposal_id in seen:
+                continue
+            seen.add(proposal_id)
+            proposal = await self._repository.get_proposal(
+                proposal_id,
+                tenant_id=session.tenant_id,
+                user_id=session.user_id,
+            )
+            if (
+                proposal is not None
+                and proposal.status is ProposalStatus.APPLIED
+                and proposal.tool.name == "recipe_creator_ai_create_recipe_from_url"
+            ):
+                return proposal
+        return None
 
     async def _execute_reads(
         self,
@@ -706,6 +787,7 @@ class ChatService:
             proposal, confirmation_digest
         )
         if already_applied:
+            await self._record_applied_proposal_message(proposal)
             return proposal
 
         spec = mutation_spec(proposal.tool.name)
@@ -716,7 +798,40 @@ class ChatService:
         )
         await self._reject_stale(proposal, current)
         claimed = await self._claim_proposal(proposal, confirmation_digest, context)
-        return await self._execute_claimed(claimed, spec, current, context)
+        applied = await self._execute_claimed(claimed, spec, current, context)
+        await self._record_applied_proposal_message(applied)
+        return applied
+
+    async def _record_applied_proposal_message(
+        self,
+        proposal: MutationProposal,
+    ) -> None:
+        if proposal.status is not ProposalStatus.APPLIED:
+            return
+        session = await self._repository.get_session(
+            proposal.session_id,
+            tenant_id=proposal.tenant_id,
+            user_id=proposal.user_id,
+        )
+        if session is None:
+            return
+        content = applied_proposal_session_message(proposal)
+        if any(
+            message.role is MessageRole.ASSISTANT
+            and message.proposal_id == proposal.uuid
+            and message.content == content
+            for message in session.messages
+        ):
+            return
+        session.messages.append(
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=content,
+                proposal_id=proposal.uuid,
+            )
+        )
+        self._touch_session(session)
+        await self._repository.save_session(session)
 
     async def _validate_confirmable(
         self,
@@ -1371,7 +1486,7 @@ def model_history(history: list[ChatMessage]) -> list[ChatMessage]:
     )
     selected_recipe = _resolved_recipe_choice(history)
     if latest_user is not None and _contains_planning_action(latest_user.content):
-        return [_planning_aware_message(latest_user)]
+        return _planning_model_history(history, latest_user)
     user_text = _recent_user_text(history)
     if not _contains_planning_action(user_text):
         return history
@@ -1389,11 +1504,63 @@ def model_history(history: list[ChatMessage]) -> list[ChatMessage]:
     ]
 
 
+def _planning_model_history(
+    history: list[ChatMessage],
+    latest_user: ChatMessage,
+) -> list[ChatMessage]:
+    contextual_recipe = _latest_applied_recipe_message(history)
+    if contextual_recipe is not None and _planning_request_uses_previous_recipe(
+        latest_user.content
+    ):
+        return [contextual_recipe, _planning_aware_message(latest_user)]
+    return [_planning_aware_message(latest_user)]
+
+
 def _contains_planning_action(value: str) -> bool:
     normalized = _normalized_text(value)
     return _contains_marker(normalized, _ACTION_MARKERS) and _contains_marker(
         normalized,
         _MEAL_PLANNING_MARKERS,
+    )
+
+
+def _planning_request_uses_previous_recipe(value: str) -> bool:
+    normalized = _normalized_text(value)
+    return _contains_marker(
+        normalized,
+        (
+            "cette recette",
+            "la recette",
+            "celle ci",
+            "celle la",
+            "ajoute la",
+            "ajouter la",
+            "ajoute ca",
+            "ajouter ca",
+            "mets la",
+            "mettre la",
+            "mets ca",
+            "mettre ca",
+            "planifie la",
+            "planifier la",
+            "planifie ca",
+            "planifier ca",
+        ),
+    )
+
+
+def _latest_applied_recipe_message(
+    history: list[ChatMessage],
+) -> ChatMessage | None:
+    return next(
+        (
+            message
+            for message in reversed(history)
+            if message.role is MessageRole.ASSISTANT
+            and message.proposal_id is not None
+            and "a ete creee avec l ia" in _normalized_text(message.content)
+        ),
+        None,
     )
 
 
@@ -1479,7 +1646,9 @@ def proposal_response_message(
 
 def proposal_applied_message(call: ToolCall) -> str:
     if call.name == "recipe_creator_ai_create_recipe_from_url":
-        return "C’est fait : la recette a été créée avec l’IA et ajoutée à vos recettes."
+        return (
+            "C’est fait : la recette a été créée avec l’IA et ajoutée à vos recettes."
+        )
     if call.name in _PLANNING_PATCH_TOOLS:
         move = _planning_move_details(call)
         if move is not None:
@@ -1496,6 +1665,31 @@ def proposal_applied_message(call: ToolCall) -> str:
                 f"{planned_date}{people}."
             )
     return "C’est fait. La modification a été appliquée dans Rekipe."
+
+
+def applied_proposal_session_message(proposal: MutationProposal) -> str:
+    if proposal.tool.name != "recipe_creator_ai_create_recipe_from_url":
+        return proposal_applied_message(proposal.tool)
+    name = _recipe_name_from_result(proposal.result)
+    label = f"« {name} »" if name else "Cette recette"
+    if duplicate_confirmation_required(proposal.result):
+        return (
+            f"{label} existe déjà dans Rekipe. Rien n’a été créé. "
+            "Si vous voulez vraiment un doublon, dites « crée-la quand même »."
+        )
+    if name:
+        return f"C’est fait : {label} a été créée avec l’IA et ajoutée à vos recettes."
+    return proposal_applied_message(proposal.tool)
+
+
+def _recipe_name_from_result(result: Any) -> str | None:
+    if not isinstance(result, Mapping):
+        return None
+    for key in ("name", "recipe_name", "existing_recipe_name"):
+        value = result.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def deterministic_recipe_creation_decision(
@@ -1569,12 +1763,46 @@ def should_auto_apply_planning_addition(
     if recipe_uuid is None:
         return False
     candidates = _latest_recipe_candidates(observations)
+    return any(
+        (
+            _selected_recipe_can_be_auto_applied(recipe_uuid, candidates, history),
+            _created_recipe_can_be_auto_applied(recipe_uuid, observations, history),
+            _unique_recipe_can_be_auto_applied(recipe_uuid, candidates, history),
+        )
+    )
+
+
+def _selected_recipe_can_be_auto_applied(
+    recipe_uuid: str,
+    candidates: list[Mapping[str, Any]],
+    history: list[ChatMessage],
+) -> bool:
     selected = next(
         (candidate for candidate in candidates if candidate.get("uuid") == recipe_uuid),
         None,
     )
-    if selected is not None and _latest_user_selected_recipe(history, selected):
-        return True
+    return selected is not None and _latest_user_selected_recipe(history, selected)
+
+
+def _created_recipe_can_be_auto_applied(
+    recipe_uuid: str,
+    observations: list[ToolObservation],
+    history: list[ChatMessage],
+) -> bool:
+    request = _latest_user_planning_add_request(history)
+    return (
+        request is not None
+        and _planning_request_uses_previous_recipe(request)
+        and _latest_user_requested_action(history)
+        and _single_recipe_detail_uuid(observations) == recipe_uuid
+    )
+
+
+def _unique_recipe_can_be_auto_applied(
+    recipe_uuid: str,
+    candidates: list[Mapping[str, Any]],
+    history: list[ChatMessage],
+) -> bool:
     return (
         _latest_user_requested_action(history)
         and _single_candidate_uuid(candidates) == recipe_uuid
@@ -2070,12 +2298,26 @@ def _planning_target_from_observations(
 
 
 def _target_date_from_request(request: str) -> str | None:
+    return (
+        _relative_date_from_request(request)
+        or _iso_date_from_request(request)
+        or _weekday_date_from_request(request)
+    )
+
+
+def _relative_date_from_request(request: str) -> str | None:
     words = set(request.split())
     today = date.today()
+    if "apres demain" in request:
+        return (today + timedelta(days=2)).isoformat()
     if "demain" in words:
         return (today + timedelta(days=1)).isoformat()
     if "aujourd" in words or "aujourdhui" in words:
         return today.isoformat()
+    return None
+
+
+def _iso_date_from_request(request: str) -> str | None:
     match = re.search(r"\b\d{4}-\d{2}-\d{2}\b", request)
     if match is None:
         return None
@@ -2083,6 +2325,18 @@ def _target_date_from_request(request: str) -> str | None:
         return date.fromisoformat(match.group()).isoformat()
     except ValueError:
         return None
+
+
+def _weekday_date_from_request(request: str) -> str | None:
+    words = set(request.split())
+    today = date.today()
+    weekday = next((day for day in _WEEKDAY_INDEX if day in words), None)
+    if weekday is None:
+        return None
+    offset = (_WEEKDAY_INDEX[weekday] - today.weekday()) % 7
+    if offset == 0 and "prochain" in words:
+        offset = 7
+    return (today + timedelta(days=offset)).isoformat()
 
 
 def _slot_code_from_request(request: str) -> str | None:
@@ -2106,10 +2360,12 @@ def _unique_read_recipe(
     candidate_uuid = expected_recipe_uuid or _single_candidate_uuid(candidates)
     if candidate_uuid is None:
         return None
+    detail = _recipe_detail_by_uuid(observations, candidate_uuid)
+    if expected_recipe_uuid is not None and detail is not None:
+        return detail
     candidate = _recipe_candidate_by_uuid(candidates, candidate_uuid)
     if candidate is None:
         return None
-    detail = _recipe_detail_by_uuid(observations, candidate_uuid)
     return detail or candidate
 
 
@@ -2164,6 +2420,40 @@ def _calendar_covers_date(calendar: Mapping[str, Any], target_date: str) -> bool
     return isinstance(slots, list) and any(
         isinstance(slot, Mapping) and slot.get("date") == target_date for slot in slots
     )
+
+
+def _calendar_observation_covers(
+    observations: list[ToolObservation],
+    target_date: str,
+) -> bool:
+    return any(
+        item.call.name == "planning_get_meal_calendar"
+        and (
+            (
+                item.call.arguments.get("date_from") == target_date
+                and item.call.arguments.get("date_to") == target_date
+            )
+            or (
+                isinstance(item.result, Mapping)
+                and _calendar_covers_date(item.result, target_date)
+            )
+        )
+        for item in observations
+    )
+
+
+def _single_recipe_detail_uuid(
+    observations: list[ToolObservation],
+) -> str | None:
+    recipe_uuids = {
+        recipe_uuid
+        for item in observations
+        if item.call.name == "recipe_get_recipe"
+        and isinstance(item.result, Mapping)
+        and isinstance((recipe_uuid := item.result.get("uuid")), str)
+        and recipe_uuid
+    }
+    return next(iter(recipe_uuids)) if len(recipe_uuids) == 1 else None
 
 
 def _result_items(
@@ -2306,7 +2596,7 @@ def _planning_addition_details(
         return None
     headcount = item.get("headcount")
     people = (
-        f" pour {headcount} personnes"
+        f" pour {headcount} {'personne' if headcount == 1 else 'personnes'}"
         if isinstance(headcount, int) and headcount > 0
         else ""
     )
