@@ -178,6 +178,13 @@ _ATTENDANCE_PHRASE = re.compile(
     r"\b(?:pour\s+)?\d+\s*(?:personnes?|convives?)\b",
     flags=re.IGNORECASE,
 )
+_RECIPE_CHOICE_LINE = re.compile(
+    r"^\s*(?P<number>\d{1,2})\s*[.)-]\s*(?P<title>\S.*)\s*$",
+    flags=re.MULTILINE,
+)
+_RECIPE_CHOICE_NUMBER_MARKERS = frozenset(
+    {"choix", "choisi", "choisis", "numero", "option", "prends", "veux"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -195,6 +202,12 @@ class ChatLimits:
     audit_ttl: timedelta = timedelta(days=30)
     message_limit: int = 50
     reasoning_rounds: int = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _RecipeChoiceContext:
+    request: str
+    selected_title: str
 
 
 class _ProposalCorrectionNeeded(Exception):
@@ -291,7 +304,7 @@ class ChatService:
                     turn_id,
                     context,
                     planning_recipe_request=(
-                        _latest_user_planning_add_request(session.messages) is not None
+                        _planning_request_for_current_turn(session.messages) is not None
                     ),
                 ):
                     yield event
@@ -390,6 +403,12 @@ class ChatService:
         catalog: list[ToolDefinition],
         observations: list[ToolObservation],
     ) -> AssistantDecision:
+        selected = deterministic_planning_selected_recipe_decision(
+            session.messages,
+            observations,
+        )
+        if selected is not None:
+            return selected
         unavailable = deterministic_planning_recipe_unavailable_decision(
             session.messages,
             observations,
@@ -521,7 +540,7 @@ class ChatService:
             return None
         if (
             call.name == "planning_create_meal_plan"
-            and _latest_user_planning_add_request(session.messages) is not None
+            and _planning_request_for_current_turn(session.messages) is not None
         ):
             raise _ProposalCorrectionNeeded(
                 [
@@ -1283,29 +1302,49 @@ def model_history(history: list[ChatMessage]) -> list[ChatMessage]:
         (item for item in reversed(history) if item.role is MessageRole.USER),
         None,
     )
-    if latest_user is not None:
-        latest_text = _normalized_text(latest_user.content)
-        self_contained_planning_action = _contains_marker(
-            latest_text, _ACTION_MARKERS
-        ) and _contains_marker(latest_text, _MEAL_PLANNING_MARKERS)
-        if self_contained_planning_action:
-            return [_planning_aware_message(latest_user)]
+    selected_recipe = _resolved_recipe_choice(history)
+    if latest_user is not None and _contains_planning_action(latest_user.content):
+        return [_planning_aware_message(latest_user)]
     user_text = _recent_user_text(history)
-    planning_action = _contains_marker(user_text, _ACTION_MARKERS) and _contains_marker(
-        user_text, _MEAL_PLANNING_MARKERS
-    )
-    if not planning_action:
+    if not _contains_planning_action(user_text):
         return history
-    return [_planning_aware_message(item) for item in history]
+    preserved_uuid = (
+        latest_user.uuid
+        if selected_recipe is not None and latest_user is not None
+        else None
+    )
+    return [
+        _planning_aware_message(
+            item,
+            preserve_numeric=item.uuid == preserved_uuid,
+        )
+        for item in history
+    ]
 
 
-def _planning_aware_message(message: ChatMessage) -> ChatMessage:
+def _contains_planning_action(value: str) -> bool:
+    normalized = _normalized_text(value)
+    return _contains_marker(normalized, _ACTION_MARKERS) and _contains_marker(
+        normalized,
+        _MEAL_PLANNING_MARKERS,
+    )
+
+
+def _planning_aware_message(
+    message: ChatMessage,
+    *,
+    preserve_numeric: bool = False,
+) -> ChatMessage:
     content = _ATTENDANCE_PHRASE.sub(
         "pour les participants inscrits sur le créneau",
         message.content,
     )
     normalized = _normalized_text(content).strip()
-    if message.role is MessageRole.USER and normalized.isdigit():
+    if (
+        message.role is MessageRole.USER
+        and normalized.isdigit()
+        and not preserve_numeric
+    ):
         content = "Utilise les participants inscrits sur le créneau."
     if message.role is MessageRole.ASSISTANT and (
         "combien" in normalized and "personne" in normalized
@@ -1398,10 +1437,19 @@ def should_auto_apply_planning_addition(
     if recipe_uuid is None:
         return False
     candidates = _latest_recipe_candidates(observations)
-    if _single_candidate_uuid(candidates) != recipe_uuid:
-        return False
-    return _latest_user_requested_action(history) or _latest_user_selected_recipe(
-        history, candidates[0]
+    selected = next(
+        (
+            candidate
+            for candidate in candidates
+            if candidate.get("uuid") == recipe_uuid
+        ),
+        None,
+    )
+    if selected is not None and _latest_user_selected_recipe(history, selected):
+        return True
+    return (
+        _latest_user_requested_action(history)
+        and _single_candidate_uuid(candidates) == recipe_uuid
     )
 
 
@@ -1409,60 +1457,34 @@ def _latest_user_selected_recipe(
     history: list[ChatMessage],
     candidate: Mapping[str, Any],
 ) -> bool:
-    latest_user_index = _latest_message_index(history, MessageRole.USER)
-    if latest_user_index is None:
-        return False
-    previous_assistant_index = _latest_message_index(
-        history[:latest_user_index], MessageRole.ASSISTANT
-    )
-    if previous_assistant_index is None:
-        return False
-    prompt = _normalized_text(history[previous_assistant_index].content)
-    if not _is_recipe_choice_prompt(prompt):
-        return False
-    selection = _normalized_text(history[latest_user_index].content).strip()
-    return _selection_matches_candidate(selection, candidate)
-
-
-def _latest_message_index(history: list[ChatMessage], role: MessageRole) -> int | None:
-    return next(
-        (
-            index
-            for index in range(len(history) - 1, -1, -1)
-            if history[index].role is role
-        ),
-        None,
-    )
-
-
-def _is_recipe_choice_prompt(prompt: str) -> bool:
-    return "plusieurs recette" in prompt and "laquelle" in prompt
-
-
-def _selection_matches_candidate(
-    selection: str,
-    candidate: Mapping[str, Any],
-) -> bool:
-    if re.search(r"\b[1-9]\b", selection):
-        return True
+    choice = _resolved_recipe_choice(history)
     title = candidate.get("name")
-    normalized_title = _normalized_text(title).strip() if isinstance(title, str) else ""
-    return bool(normalized_title and normalized_title in selection)
+    if choice is None or not isinstance(title, str):
+        return False
+    return _normalized_text(title).strip() == _normalized_text(
+        choice.selected_title
+    ).strip()
 
 
 def deterministic_planning_addition_decision(
     history: list[ChatMessage],
     observations: list[ToolObservation],
+    *,
+    request: str | None = None,
+    expected_recipe_uuid: str | None = None,
 ) -> AssistantDecision | None:
     """Finish the standard unique-recipe planning flow from trusted reads."""
-    request = _latest_user_planning_add_request(history)
+    request = request or _latest_user_planning_add_request(history)
     if request is None:
         return None
     target_date, slot_code = _planning_target_from_observations(
         request,
         observations,
     )
-    recipe = _unique_read_recipe(observations)
+    recipe = _unique_read_recipe(
+        observations,
+        expected_recipe_uuid=expected_recipe_uuid,
+    )
     plan_uuid = _unique_covering_plan_uuid(observations, target_date)
     if target_date is None or slot_code is None or recipe is None or plan_uuid is None:
         return None
@@ -1544,6 +1566,126 @@ def _unavailable_recipe_detail(candidate: Mapping[str, Any]) -> str:
     return "elle n’est pas encore active"
 
 
+def deterministic_planning_selected_recipe_decision(
+    history: list[ChatMessage],
+    observations: list[ToolObservation],
+) -> AssistantDecision | None:
+    """Resolve a numbered recipe choice without asking the model to infer it again."""
+    choice = _resolved_recipe_choice(history)
+    if choice is None:
+        return None
+    target_date = _target_date_from_request(choice.request)
+    slot_code = _slot_code_from_request(choice.request)
+    if target_date is None or slot_code is None:
+        return None
+    reads = _selected_recipe_read_calls(choice, target_date, observations)
+    if reads:
+        return AssistantDecision(message="Je retrouve ce choix.", read_calls=reads)
+    candidate = _selected_recipe_candidate(
+        _latest_recipe_candidates(observations),
+        choice.selected_title,
+    )
+    if candidate is None:
+        return AssistantDecision(
+            message=(
+                f"Je ne retrouve plus « {choice.selected_title} » parmi les "
+                "recettes disponibles. Rien n’a été ajouté."
+            )
+        )
+    return _selected_recipe_candidate_decision(
+        choice,
+        candidate,
+        history,
+        observations,
+    )
+
+
+def _selected_recipe_read_calls(
+    choice: _RecipeChoiceContext,
+    target_date: str,
+    observations: list[ToolObservation],
+) -> list[ToolCall]:
+    observed_tools = {item.call.name for item in observations}
+    reads: list[ToolCall] = []
+    if "planning_get_meal_calendar" not in observed_tools:
+        reads.append(
+            ToolCall(
+                name="planning_get_meal_calendar",
+                arguments={"date_from": target_date, "date_to": target_date},
+            )
+        )
+    if "recipe_list_recipes" not in observed_tools:
+        reads.append(
+            ToolCall(
+                name="recipe_list_recipes",
+                arguments={
+                    "name": choice.selected_title,
+                    "meal_planner_eligible": True,
+                },
+            )
+        )
+    return reads
+
+
+def _selected_recipe_candidate_decision(
+    choice: _RecipeChoiceContext,
+    candidate: Mapping[str, Any],
+    history: list[ChatMessage],
+    observations: list[ToolObservation],
+) -> AssistantDecision | None:
+    if candidate.get("meal_planner_eligible") is False:
+        return AssistantDecision(
+            message=(
+                f"Je ne peux pas ajouter « {choice.selected_title} » au planning : "
+                f"{_unavailable_recipe_detail(candidate)}."
+            )
+        )
+    recipe_uuid = candidate.get("uuid")
+    if not isinstance(recipe_uuid, str) or not recipe_uuid:
+        return AssistantDecision(
+            message=(
+                f"Je ne peux pas utiliser « {choice.selected_title} » pour le "
+                "moment. Rien n’a été ajouté."
+            )
+        )
+    recipe_detail = _recipe_detail_observation(observations, recipe_uuid)
+    if recipe_detail is None:
+        return AssistantDecision(
+            message="Je vérifie la recette choisie.",
+            read_calls=[
+                ToolCall(name="recipe_get_recipe", arguments={"uuid": recipe_uuid})
+            ],
+        )
+    if not isinstance(recipe_detail.result, Mapping):
+        return AssistantDecision(
+            message=(
+                f"La recette « {choice.selected_title} » n’est plus disponible. "
+                "Rien n’a été ajouté."
+            )
+        )
+    return deterministic_planning_addition_decision(
+        history,
+        observations,
+        request=choice.request,
+        expected_recipe_uuid=recipe_uuid,
+    )
+
+
+def _recipe_detail_observation(
+    observations: list[ToolObservation],
+    recipe_uuid: str,
+) -> ToolObservation | None:
+    return next(
+        (
+            item
+            for item in reversed(observations)
+            if item.call.name == "recipe_get_recipe"
+            and item.call.arguments.get("uuid") == recipe_uuid
+        ),
+        None,
+    )
+
+
 def deterministic_planning_recipe_choice_decision(
     history: list[ChatMessage],
     observations: list[ToolObservation],
@@ -1568,6 +1710,145 @@ def deterministic_planning_recipe_choice_decision(
             f"J’ai trouvé plusieurs recettes :\n{choices}\nLaquelle veux-tu ajouter ?"
         )
     )
+
+
+def _planning_request_for_current_turn(
+    history: list[ChatMessage],
+) -> str | None:
+    direct_request = _latest_user_planning_add_request(history)
+    if direct_request is not None:
+        return direct_request
+    choice = _resolved_recipe_choice(history)
+    return choice.request if choice is not None else None
+
+
+def _resolved_recipe_choice(
+    history: list[ChatMessage],
+) -> _RecipeChoiceContext | None:
+    latest_user_index = _latest_user_message_index(history)
+    if (
+        latest_user_index is None
+        or _latest_user_planning_add_request(history) is not None
+    ):
+        return None
+    prompt = _latest_recipe_choice_prompt(history, latest_user_index)
+    if prompt is None:
+        return None
+    prompt_index, choices = prompt
+    request = _planning_request_before(history, prompt_index)
+    selected_title = _selected_title_after_prompt(
+        history,
+        prompt_index,
+        latest_user_index,
+        choices,
+    )
+    if request is None or selected_title is None:
+        return None
+    return _RecipeChoiceContext(request=request, selected_title=selected_title)
+
+
+def _latest_user_message_index(history: list[ChatMessage]) -> int | None:
+    return next(
+        (
+            index
+            for index in range(len(history) - 1, -1, -1)
+            if history[index].role is MessageRole.USER
+        ),
+        None,
+    )
+
+
+def _latest_recipe_choice_prompt(
+    history: list[ChatMessage],
+    latest_user_index: int,
+) -> tuple[int, list[tuple[int, str]]] | None:
+    for prompt_index in range(latest_user_index - 1, -1, -1):
+        prompt = history[prompt_index]
+        if prompt.role is not MessageRole.ASSISTANT:
+            continue
+        choices = _recipe_choices_from_prompt(prompt.content)
+        if len(choices) >= 2:
+            return prompt_index, choices
+    return None
+
+
+def _selected_title_after_prompt(
+    history: list[ChatMessage],
+    prompt_index: int,
+    latest_user_index: int,
+    choices: list[tuple[int, str]],
+) -> str | None:
+    messages = history[prompt_index + 1 : latest_user_index + 1]
+    for message in reversed(messages):
+        if message.role is MessageRole.USER:
+            selected = _selected_title_from_choice(message.content, choices)
+            if selected is not None:
+                return selected
+    return None
+
+
+def _recipe_choices_from_prompt(content: str) -> list[tuple[int, str]]:
+    normalized = _normalized_text(content)
+    if "plusieurs recette" not in normalized or "laquelle" not in normalized:
+        return []
+    return [
+        (int(match.group("number")), match.group("title").strip())
+        for match in _RECIPE_CHOICE_LINE.finditer(content)
+    ]
+
+
+def _planning_request_before(
+    history: list[ChatMessage],
+    stop: int,
+) -> str | None:
+    for message in reversed(history[:stop]):
+        if message.role is not MessageRole.USER:
+            continue
+        normalized = _normalized_text(message.content)
+        if _contains_marker(normalized, _PLANNING_ADD_MARKERS) and _contains_marker(
+            normalized,
+            _MEAL_PLANNING_MARKERS,
+        ):
+            return normalized
+    return None
+
+
+def _selected_title_from_choice(
+    selection: str,
+    choices: list[tuple[int, str]],
+) -> str | None:
+    normalized = _normalized_text(selection).strip()
+    title_matches = [
+        title
+        for _number, title in choices
+        if _normalized_text(title).strip() in normalized
+    ]
+    if len(title_matches) == 1:
+        return title_matches[0]
+
+    numbers = re.findall(r"\b\d{1,2}\b", normalized)
+    tokens = set(normalized.split())
+    accepts_number = normalized.isdigit() or bool(
+        tokens & _RECIPE_CHOICE_NUMBER_MARKERS
+    )
+    if len(numbers) != 1 or not accepts_number:
+        return None
+    number = int(numbers[0])
+    return next((title for index, title in choices if index == number), None)
+
+
+def _selected_recipe_candidate(
+    candidates: list[Mapping[str, Any]],
+    selected_title: str,
+) -> Mapping[str, Any] | None:
+    normalized_title = _normalized_text(selected_title).strip()
+    matches = [
+        candidate
+        for candidate in candidates
+        if isinstance((title := candidate.get("name")), str)
+        and _normalized_text(title).strip() == normalized_title
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _latest_user_planning_add_request(history: list[ChatMessage]) -> str | None:
@@ -1639,18 +1920,44 @@ def _slot_code_from_request(request: str) -> str | None:
 
 def _unique_read_recipe(
     observations: list[ToolObservation],
+    *,
+    expected_recipe_uuid: str | None = None,
 ) -> Mapping[str, Any] | None:
     candidates = _latest_recipe_candidates(observations)
-    candidate_uuid = _single_candidate_uuid(candidates)
+    candidate_uuid = expected_recipe_uuid or _single_candidate_uuid(candidates)
     if candidate_uuid is None:
         return None
-    recipes = [
+    candidate = _recipe_candidate_by_uuid(candidates, candidate_uuid)
+    if candidate is None:
+        return None
+    detail = _recipe_detail_by_uuid(observations, candidate_uuid)
+    return detail or candidate
+
+
+def _recipe_candidate_by_uuid(
+    candidates: list[Mapping[str, Any]],
+    recipe_uuid: str,
+) -> Mapping[str, Any] | None:
+    matches = [
+        candidate
+        for candidate in candidates
+        if candidate.get("uuid") == recipe_uuid
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _recipe_detail_by_uuid(
+    observations: list[ToolObservation],
+    recipe_uuid: str,
+) -> Mapping[str, Any] | None:
+    matches = [
         item.result
         for item in observations
-        if item.call.name == "recipe_get_recipe" and isinstance(item.result, Mapping)
+        if item.call.name == "recipe_get_recipe"
+        and isinstance(item.result, Mapping)
+        and item.result.get("uuid") == recipe_uuid
     ]
-    matches = [item for item in recipes if item.get("uuid") == candidate_uuid]
-    return matches[0] if len(matches) == 1 else candidates[0]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _unique_covering_plan_uuid(

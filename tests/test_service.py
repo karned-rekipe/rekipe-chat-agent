@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Mapping, Sequence
 from copy import deepcopy
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any
 
 import pytest
@@ -416,6 +416,10 @@ def test_only_explicit_unique_recipe_addition_can_be_auto_applied() -> None:
         unique,
         [
             ChatMessage(
+                role=MessageRole.USER,
+                content="Ajoute une salade demain midi",
+            ),
+            ChatMessage(
                 role=MessageRole.ASSISTANT,
                 content=(
                     "J’ai trouvé plusieurs recettes :\n"
@@ -424,6 +428,128 @@ def test_only_explicit_unique_recipe_addition_can_be_auto_applied() -> None:
             ),
             ChatMessage(role=MessageRole.USER, content="La 2, salade César"),
         ],
+    )
+
+
+def test_model_history_preserves_a_numbered_recipe_choice() -> None:
+    history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Ajoute une salade demain midi",
+        ),
+        ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content=(
+                "J’ai trouvé plusieurs recettes :\n"
+                "1. Salade pastèque-feta\n"
+                "2. salade grecque\n"
+                "Laquelle veux-tu ajouter ?"
+            ),
+        ),
+        ChatMessage(role=MessageRole.USER, content="2"),
+    ]
+
+    assert model_history(history)[-1].content == "2"
+
+
+@pytest.mark.parametrize(
+    ("selection", "repeated_prompt"),
+    [
+        ("2", False),
+        ("Je veux la 2", False),
+        ("J'ai choisi une salade grecque à l'étape précédente !!!", True),
+    ],
+)
+@pytest.mark.asyncio
+async def test_numbered_recipe_choice_is_applied_without_another_model_decision(
+    selection: str,
+    repeated_prompt: bool,
+) -> None:
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.extend(
+        [
+            ToolDefinition(name="planning_get_meal_calendar", input_schema={}),
+            ToolDefinition(name="planning_patch_calendar", input_schema={}),
+        ]
+    )
+    gateway.recipe_candidates = [
+        {"uuid": "recipe-watermelon", "name": "Salade pastèque-feta"},
+        {"uuid": "recipe-greek", "name": "salade grecque"},
+    ]
+    gateway.state["recipe-greek"] = {
+        "uuid": "recipe-greek",
+        "name": "salade grecque",
+        "description": "Une salade fraîche.",
+        "servings": 4,
+        "version": 2,
+        "ingredients": [{"name": "tomate"}],
+    }
+    gateway.state["plan-1"] = {
+        "uuid": "plan-1",
+        "version": 4,
+        "slots": [
+            {
+                "date": tomorrow,
+                "slot_code": "lunch",
+                "headcount": 2,
+                "member_ids": ["member-1", "member-2"],
+                "items": [],
+            }
+        ],
+    }
+    service = ChatService(repository, gateway, FakeModel())
+    session = await service.create_session(context())
+    session.messages.extend(
+        [
+            ChatMessage(
+                role=MessageRole.USER,
+                content="Ajoute une salade demain midi",
+            ),
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content=(
+                    "J’ai trouvé plusieurs recettes :\n"
+                    "1. Salade pastèque-feta\n"
+                    "2. salade grecque\n"
+                    "Laquelle veux-tu ajouter ?"
+                ),
+            ),
+        ]
+    )
+    if repeated_prompt:
+        session.messages.extend(
+            [
+                ChatMessage(role=MessageRole.USER, content="2"),
+                ChatMessage(
+                    role=MessageRole.ASSISTANT,
+                    content=(
+                        "Il y a encore plusieurs salades possibles. "
+                        "Laquelle veux-tu ajouter pour demain midi ?"
+                    ),
+                ),
+            ]
+        )
+    await repository.save_session(session)
+
+    events = await collect(
+        service.stream_turn(session.uuid, selection, context())
+    )
+
+    proposal = next(
+        event.data["proposal"] for event in events if event.event == "proposal"
+    )
+    assert proposal["status"] == "applied"
+    assert proposal["tool"]["arguments"]["payload"]["operations"][0]["item"][
+        "recipe_uuid"
+    ] == "recipe-greek"
+    assert gateway.state["plan-1"]["slots"][0]["items"][0]["recipe_uuid"] == (
+        "recipe-greek"
+    )
+    assert any(
+        name == "recipe_get_recipe" and arguments == {"uuid": "recipe-greek"}
+        for name, arguments in gateway.calls
     )
 
 
