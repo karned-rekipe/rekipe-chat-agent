@@ -15,6 +15,7 @@ from application.service import (
     compact_value,
     deterministic_planning_addition_decision,
     deterministic_planning_recipe_choice_decision,
+    deterministic_planning_selected_recipe_decision,
     find_uuid,
     model_history,
     needs_planning_action_completion,
@@ -457,6 +458,7 @@ def test_model_history_preserves_a_numbered_recipe_choice() -> None:
     [
         ("2", False),
         ("Je veux la 2", False),
+        ("salade grecque", False),
         ("J'ai choisi une salade grecque à l'étape précédente !!!", True),
     ],
 )
@@ -533,23 +535,101 @@ async def test_numbered_recipe_choice_is_applied_without_another_model_decision(
         )
     await repository.save_session(session)
 
-    events = await collect(
-        service.stream_turn(session.uuid, selection, context())
-    )
+    events = await collect(service.stream_turn(session.uuid, selection, context()))
 
     proposal = next(
         event.data["proposal"] for event in events if event.event == "proposal"
     )
     assert proposal["status"] == "applied"
-    assert proposal["tool"]["arguments"]["payload"]["operations"][0]["item"][
-        "recipe_uuid"
-    ] == "recipe-greek"
+    assert (
+        proposal["tool"]["arguments"]["payload"]["operations"][0]["item"]["recipe_uuid"]
+        == "recipe-greek"
+    )
     assert gateway.state["plan-1"]["slots"][0]["items"][0]["recipe_uuid"] == (
         "recipe-greek"
     )
     assert any(
         name == "recipe_get_recipe" and arguments == {"uuid": "recipe-greek"}
         for name, arguments in gateway.calls
+    )
+
+
+def test_recipe_choice_does_not_consume_a_later_planning_command() -> None:
+    history = [
+        ChatMessage(
+            role=MessageRole.USER,
+            content="Ajoute une salade demain midi",
+        ),
+        ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content=(
+                "J’ai trouvé plusieurs recettes :\n"
+                "1. Salade pastèque-feta\n"
+                "2. salade grecque\n"
+                "Laquelle veux-tu ajouter ?"
+            ),
+        ),
+        ChatMessage(role=MessageRole.USER, content="2"),
+        ChatMessage(
+            role=MessageRole.ASSISTANT,
+            content=(
+                "C’est fait : « Salade grecque » a été ajoutée au déjeuner "
+                "du 15 décembre pour 2 personnes."
+            ),
+        ),
+        ChatMessage(
+            role=MessageRole.USER,
+            content=(
+                "Déplace la salade grecque du déjeuner du 15 décembre "
+                "au déjeuner du 17 décembre."
+            ),
+        ),
+    ]
+
+    assert deterministic_planning_selected_recipe_decision(history, []) is None
+
+
+@pytest.mark.parametrize(
+    "user_message",
+    [
+        "Déplace la salade grecque du déjeuner du 15 décembre au déjeuner du 17 décembre.",
+        "Mets la salade grecque de demain midi à mercredi midi.",
+    ],
+)
+def test_planning_move_is_not_routed_as_a_recipe_addition(
+    user_message: str,
+) -> None:
+    observations = [
+        ToolObservation(
+            call=ToolCall(
+                name="planning_get_meal_calendar",
+                arguments={
+                    "date_from": "2026-12-15",
+                    "date_to": "2026-12-15",
+                },
+            ),
+            result={
+                "uuid": "plan-1",
+                "slots": [
+                    {
+                        "date": "2026-12-15",
+                        "slot_code": "lunch",
+                    }
+                ],
+            },
+        ),
+        ToolObservation(
+            call=ToolCall(name="recipe_list_recipes"),
+            result=[{"uuid": "recipe-greek", "name": "salade grecque"}],
+        ),
+    ]
+
+    assert (
+        deterministic_planning_addition_decision(
+            [ChatMessage(role=MessageRole.USER, content=user_message)],
+            observations,
+        )
+        is None
     )
 
 

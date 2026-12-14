@@ -142,6 +142,36 @@ _PLANNING_ADD_MARKERS = (
     "planifier",
 )
 
+_PLANNING_MOVE_MARKERS = (
+    "avance",
+    "avancer",
+    "decale",
+    "decaler",
+    "deplace",
+    "deplacer",
+    "passe",
+    "passer",
+    "reporte",
+    "reporter",
+)
+
+_PLANNING_TIME_MARKERS = (
+    "aujourd hui",
+    "demain",
+    "apres demain",
+    "lundi",
+    "mardi",
+    "mercredi",
+    "jeudi",
+    "vendredi",
+    "samedi",
+    "dimanche",
+)
+
+_PLANNING_MOVE_RANGE = re.compile(
+    r"\b(?:de|du)\s+(?P<source>.+?)\s+(?:a|au|aux)\s+(?P<target>.+)$"
+)
+
 _CONFIRMATION_MARKERS = (
     "faut il",
     "puis je",
@@ -1438,11 +1468,7 @@ def should_auto_apply_planning_addition(
         return False
     candidates = _latest_recipe_candidates(observations)
     selected = next(
-        (
-            candidate
-            for candidate in candidates
-            if candidate.get("uuid") == recipe_uuid
-        ),
+        (candidate for candidate in candidates if candidate.get("uuid") == recipe_uuid),
         None,
     )
     if selected is not None and _latest_user_selected_recipe(history, selected):
@@ -1461,9 +1487,10 @@ def _latest_user_selected_recipe(
     title = candidate.get("name")
     if choice is None or not isinstance(title, str):
         return False
-    return _normalized_text(title).strip() == _normalized_text(
-        choice.selected_title
-    ).strip()
+    return (
+        _normalized_text(title).strip()
+        == _normalized_text(choice.selected_title).strip()
+    )
 
 
 def deterministic_planning_addition_decision(
@@ -1778,13 +1805,10 @@ def _selected_title_after_prompt(
     latest_user_index: int,
     choices: list[tuple[int, str]],
 ) -> str | None:
-    messages = history[prompt_index + 1 : latest_user_index + 1]
-    for message in reversed(messages):
-        if message.role is MessageRole.USER:
-            selected = _selected_title_from_choice(message.content, choices)
-            if selected is not None:
-                return selected
-    return None
+    latest_user = history[latest_user_index]
+    if latest_user_index <= prompt_index or latest_user.role is not MessageRole.USER:
+        return None
+    return _selected_title_from_choice(latest_user.content, choices)
 
 
 def _recipe_choices_from_prompt(content: str) -> list[tuple[int, str]]:
@@ -1818,16 +1842,17 @@ def _selected_title_from_choice(
     choices: list[tuple[int, str]],
 ) -> str | None:
     normalized = _normalized_text(selection).strip()
-    title_matches = [
-        title
-        for _number, title in choices
-        if _normalized_text(title).strip() in normalized
-    ]
-    if len(title_matches) == 1:
-        return title_matches[0]
-
     numbers = re.findall(r"\b\d{1,2}\b", normalized)
     tokens = set(normalized.split())
+    selected_by_name = _selected_title_by_name(
+        normalized,
+        choices,
+        numbers,
+        tokens,
+    )
+    if selected_by_name is not None:
+        return selected_by_name
+
     accepts_number = normalized.isdigit() or bool(
         tokens & _RECIPE_CHOICE_NUMBER_MARKERS
     )
@@ -1835,6 +1860,37 @@ def _selected_title_from_choice(
         return None
     number = int(numbers[0])
     return next((title for index, title in choices if index == number), None)
+
+
+def _selected_title_by_name(
+    normalized: str,
+    choices: list[tuple[int, str]],
+    numbers: list[str],
+    tokens: set[str],
+) -> str | None:
+    title_matches = [
+        title
+        for _number, title in choices
+        if _normalized_text(title).strip() in normalized
+    ]
+    if len(title_matches) != 1:
+        return None
+    normalized_title = _normalized_text(title_matches[0]).strip()
+    is_bare_title = normalized in {
+        normalized_title,
+        f"le {normalized_title}",
+        f"la {normalized_title}",
+        f"l {normalized_title}",
+    }
+    numbered_choice = len(numbers) == 1 and any(
+        index == int(numbers[0]) for index, _title in choices
+    )
+    is_choice_phrase = bool(tokens & _RECIPE_CHOICE_NUMBER_MARKERS)
+    return (
+        title_matches[0]
+        if is_bare_title or numbered_choice or is_choice_phrase
+        else None
+    )
 
 
 def _selected_recipe_candidate(
@@ -1863,7 +1919,28 @@ def _latest_user_planning_add_request(history: list[ChatMessage]) -> str | None:
         return None
     if not _contains_marker(normalized, _MEAL_PLANNING_MARKERS):
         return None
+    if _is_planning_move_request(normalized):
+        return None
     return normalized
+
+
+def _is_planning_move_request(normalized: str) -> bool:
+    if _contains_marker(normalized, _PLANNING_MOVE_MARKERS):
+        return True
+    move_range = _PLANNING_MOVE_RANGE.search(normalized)
+    if move_range is None:
+        return False
+    return _has_planning_time_reference(
+        move_range.group("source")
+    ) and _has_planning_time_reference(move_range.group("target"))
+
+
+def _has_planning_time_reference(value: str) -> bool:
+    return (
+        _contains_marker(value, _MEAL_PLANNING_MARKERS)
+        or _contains_marker(value, _PLANNING_TIME_MARKERS)
+        or re.search(r"\b\d{1,2}(?:/\d{1,2})?\b", value) is not None
+    )
 
 
 def _planning_target_from_observations(
@@ -1939,9 +2016,7 @@ def _recipe_candidate_by_uuid(
     recipe_uuid: str,
 ) -> Mapping[str, Any] | None:
     matches = [
-        candidate
-        for candidate in candidates
-        if candidate.get("uuid") == recipe_uuid
+        candidate for candidate in candidates if candidate.get("uuid") == recipe_uuid
     ]
     return matches[0] if len(matches) == 1 else None
 
