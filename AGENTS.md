@@ -16,8 +16,14 @@ par `mcp-gateway`.
 - Deny-by-default : un outil MCP decouvert n'est jamais automatiquement expose
   au modele.
 - Les lectures allowlistees peuvent etre executees pendant un tour.
-- Une ecriture allowlistee cree une proposition persistante ; seul l'endpoint
-  de confirmation peut l'executer.
+- Une ecriture allowlistee cree toujours une proposition persistante.
+- La creation IA d'une recette depuis une URL utilise exclusivement l'outil
+  gateway `recipe_creator_ai_create_recipe_from_url`, reste confirmable et ne
+  force un doublon qu'apres une demande explicite de l'utilisateur.
+- Seul l'ajout explicite d'une recette unique dans un creneau de planning peut
+  etre applique dans le meme tour, apres les memes controles de cible, version,
+  digest et acquisition atomique qu'une confirmation. Toute ambiguite ou autre
+  mutation reste soumise a confirmation.
 - Les suppressions, purges et operations administratives restent interdites.
 - Une ecriture n'est jamais retentee automatiquement.
 - Le bearer, le tenant et la correlation sont propages par liste fermee.

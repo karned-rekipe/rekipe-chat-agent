@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 READ_TOOL_ALLOWLIST = frozenset(
     {
-        "recipe_get_profile",
         "recipe_get_recipe",
         "recipe_list_recipes",
         "recipe_get_ingredient",
@@ -57,9 +56,14 @@ class MutationSpec:
     expected_version_argument: str | None = None
     create_result_read_tool: str | None = None
     warning: str | None = None
+    read_calendar_dates: bool = False
 
 
 MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
+    "recipe_creator_ai_create_recipe_from_url": MutationSpec(
+        create_result_read_tool="recipe_get_recipe",
+        warning="La recette sera créée avec l’IA à partir du lien fourni.",
+    ),
     "recipe_create_recipe": MutationSpec(
         create_result_read_tool="recipe_get_recipe",
         warning="La recette sera créée avec l'agrégat complet affiché.",
@@ -88,9 +92,14 @@ MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
         expected_version_argument="expected_version",
     ),
     "planning_patch_meal_plan_slots": MutationSpec(
-        read_tool="planning_get_meal_plan",
+        read_tool="planning_get_meal_calendar",
         target_argument="uuid",
         expected_version_argument="expected_version",
+        read_calendar_dates=True,
+    ),
+    "planning_patch_calendar": MutationSpec(
+        read_tool="planning_get_meal_calendar",
+        read_calendar_dates=True,
     ),
     "planning_transition_meal_plan_status": MutationSpec(
         read_tool="planning_get_meal_plan",

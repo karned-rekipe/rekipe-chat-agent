@@ -24,7 +24,7 @@ _FORWARDED_HEADERS = frozenset(
 
 
 class FastMCPGatewayAdapter:
-    def __init__(self, url: str, *, timeout_seconds: float = 120) -> None:
+    def __init__(self, url: str, *, timeout_seconds: float = 300) -> None:
         self._url = url
         self._timeout_seconds = timeout_seconds
 

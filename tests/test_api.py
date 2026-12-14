@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from adapters.input.api import build_app
 from application.service import RequestContext
-from domain.errors import NotFoundError
+from domain.errors import ExecutionInDoubtError, NotFoundError
 from domain.models import (
     ChatEvent,
     ChatSession,
@@ -57,9 +57,7 @@ class StubService:
         assert limit > 0
         return [self.session]
 
-    async def get_session(
-        self, session_id: str, _ctx: RequestContext
-    ) -> ChatSession:
+    async def get_session(self, session_id: str, _ctx: RequestContext) -> ChatSession:
         if session_id == "missing":
             raise NotFoundError("Conversation introuvable")
         return self.session
@@ -69,6 +67,12 @@ class StubService:
     ) -> AsyncIterator[ChatEvent]:
         if content == "error":
             raise NotFoundError("Tour introuvable")
+        if content == "in_doubt":
+            raise ExecutionInDoubtError(
+                "Résultat MCP incertain; l'écriture ne sera pas rejouée"
+            )
+        if content == "passe internal":
+            raise RuntimeError("sensitive downstream detail")
         yield ChatEvent(
             event="text_delta",
             session_id=session_id,
@@ -103,6 +107,14 @@ class StubService:
 
 
 HEADERS = {"X-User-ID": "alice", "X-Tenant-URI": "foyer"}
+
+
+class CapturingAudit:
+    def __init__(self) -> None:
+        self.records: list[dict[str, object]] = []
+
+    def record(self, _ctx: RequestContext, **metadata: object) -> None:
+        self.records.append(metadata)
 
 
 def test_api_contract_and_sse() -> None:
@@ -179,3 +191,38 @@ def test_api_errors_are_sanitized() -> None:
     )
     assert "event: error" in stream.text
     assert "not_found" in stream.text
+    uncertain = client.post(
+        "/v1/chat/sessions/id/messages/stream",
+        headers=HEADERS,
+        json={"content": "in_doubt"},
+    )
+    assert "event: error" in uncertain.text
+    assert "Vérifiez le planning avant de réessayer" in uncertain.text
+    assert "MCP" not in uncertain.text
+
+
+def test_internal_move_error_explains_recovery_without_leaking_details() -> None:
+    service = StubService()
+    audit = CapturingAudit()
+    app = build_app(
+        service,  # type: ignore[arg-type]
+        RequestAuthenticator(RuntimeSettings(auth_disabled=True)),
+        audit=audit,  # type: ignore[arg-type]
+    )
+    client = TestClient(app)
+
+    stream = client.post(
+        "/v1/chat/sessions/id/messages/stream",
+        headers=HEADERS,
+        json={"content": "passe internal"},
+    )
+
+    assert "Je n’ai pas pu préparer ce déplacement" in stream.text
+    assert "le jour et le repas de départ" in stream.text
+    assert "Rien n’a été modifié" in stream.text
+    assert "sensitive downstream detail" not in stream.text
+    assert "RuntimeError" not in stream.text
+    turn_audit = audit.records[-1]
+    assert turn_audit["outcome"] == "internal_error"
+    assert turn_audit["error_type"] == "RuntimeError"
+    assert str(turn_audit["error_source"]).endswith("stream_turn")

@@ -2,7 +2,7 @@
 
 Service conversationnel transverse de Rekipe. Il conserve un historique court,
 interroge exclusivement la gateway MCP unifiee et transforme toute mutation
-autorisee en proposition explicite avant execution.
+autorisee en proposition persistante avant execution.
 
 ## Frontieres
 
@@ -38,6 +38,27 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 
 - les lectures passent par `read_calls` ;
 - les mutations allowlistees produisent une `MutationProposal` ;
+- une demande naturelle de creation ou d'import de recette contenant une URL
+  est routee vers `recipe_creator_ai_create_recipe_from_url`, puis confirmee
+  avant d'appeler l'agent IA specialise ;
+- un doublon detecte n'est pas cree silencieusement : l'utilisateur peut
+  demander explicitement « cree-la quand meme », ce qui produit une nouvelle
+  proposition confirmable avec `allow_duplicate=true` ;
+- un ajout explicite au planning est applique dans le meme tour uniquement si
+  la recherche ne retourne qu'une recette candidate correspondant a l'item ;
+- la recherche classe le catalogue Recipe par titre, sous-titre, description,
+  type, tags et ingredients, sans dupliquer les recettes dans une base
+  vectorielle ; accents, variantes usuelles et fautes simples sont toleres ;
+- plusieurs recettes candidates provoquent une demande de choix numerotee sans
+  ecriture ; la reponse de selection applique directement l'ajout choisi ;
+- les ajouts et deplacements utilisent `planning_patch_calendar`, contrat
+  canonique qui etend le calendrier perpetuel aux dates demandees ;
+- la relecture d'un creneau passe par le calendrier Meal Planner couvrant les
+  dates modifiees, afin d'utiliser ses participants calcules ;
+- un creneau sans participant n'est jamais modifie et la reponse propose, si
+  possible, des creneaux proches auxquels une personne participe ;
+- un deplacement est une seule proposition atomique `remove_item` + `add_item`
+  et reste soumis a une confirmation metier lisible ;
 - les suppressions, purges, fusions, synchronisations et operations
   administratives sont absentes ;
 - une confirmation relit la cible, controle son empreinte/version, acquiert
@@ -45,7 +66,9 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 - une issue downstream incertaine devient `in_doubt` et n'est jamais retentee.
 
 L'ajout d'un outil suit `SKILLS.md` et exige les tests de proposition,
-confirmation, stale, idempotence et relecture.
+confirmation, stale, idempotence et relecture. L'exception additive exige aussi
+des tests de resolution unique, de faute de frappe, de recherche descriptive,
+d'ambiguite sans ecriture, de creneau vide et de selection explicite.
 
 ## Authentification
 
@@ -68,6 +91,7 @@ le meme couple sujet/tenant.
 | `REKIPE_CHAT_HOST` | `127.0.0.1` | Adresse d'ecoute |
 | `REKIPE_CHAT_PORT` | `8056` | Port API |
 | `REKIPE_CHAT_GATEWAY_URL` | `http://127.0.0.1:8051/mcp` | Endpoint MCP unique |
+| `REKIPE_CHAT_GATEWAY_TIMEOUT_SECONDS` | `300` | Timeout des actions MCP longues |
 | `REKIPE_CHAT_MONGODB_URL` | `mongodb://127.0.0.1:5971` | MongoDB |
 | `REKIPE_CHAT_AUTH_DISABLED` | `false` | Bypass local explicite |
 | `REKIPE_CHAT_AUTH_ISSUER_URL` | - | Issuer Keycloak |
