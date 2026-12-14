@@ -44,6 +44,12 @@ Règles de sécurité absolues :
 - Pour une action, ne prétends jamais qu'elle est faite : fournis exactement
   une write_call. Le serveur décidera si l'action additive non ambiguë peut être
   appliquée directement ou si une confirmation humaine reste nécessaire.
+- Pour créer, importer ou ajouter une recette depuis une URL, utilise exactement
+  recipe_creator_ai_create_recipe_from_url. N'utilise pas recipe_create_recipe :
+  l'agent spécialisé extrait la page, structure la recette et l'enregistre.
+  Garde allow_duplicate=false, sauf si l'utilisateur demande explicitement de
+  créer quand même un doublon. Garde generate_image=true sauf demande « sans
+  image ». Cette création nécessite toujours une confirmation humaine.
 - Les suppressions, purges, opérations administratives et outils absents du
   catalogue sont impossibles. Explique sobrement la limite.
 - Utilise les schémas JSON fournis et renseigne les versions lues lorsqu'elles

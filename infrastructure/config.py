@@ -31,7 +31,7 @@ class RuntimeSettings(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8056, ge=1, le=65_535)
     gateway_url: str = "http://127.0.0.1:8051/mcp"
-    gateway_timeout_seconds: float = Field(default=120, gt=0, le=300)
+    gateway_timeout_seconds: float = Field(default=300, gt=0, le=300)
     mongodb_url: str = "mongodb://127.0.0.1:5971"
     mongodb_database: str = "rekipe-chat-agent"
     auth_disabled: bool = False
@@ -80,7 +80,7 @@ def load_runtime_settings(env: dict[str, str] | None = None) -> RuntimeSettings:
             "REKIPE_CHAT_GATEWAY_URL", "http://127.0.0.1:8051/mcp"
         ),
         gateway_timeout_seconds=float(
-            values.get("REKIPE_CHAT_GATEWAY_TIMEOUT_SECONDS", "120")
+            values.get("REKIPE_CHAT_GATEWAY_TIMEOUT_SECONDS", "300")
         ),
         mongodb_url=values.get(
             "REKIPE_CHAT_MONGODB_URL", "mongodb://127.0.0.1:5971"

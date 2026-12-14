@@ -60,6 +60,10 @@ class MutationSpec:
 
 
 MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
+    "recipe_creator_ai_create_recipe_from_url": MutationSpec(
+        create_result_read_tool="recipe_get_recipe",
+        warning="La recette sera créée avec l’IA à partir du lien fourni.",
+    ),
     "recipe_create_recipe": MutationSpec(
         create_result_read_tool="recipe_get_recipe",
         warning="La recette sera créée avec l'agrégat complet affiché.",

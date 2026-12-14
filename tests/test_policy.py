@@ -11,6 +11,9 @@ def test_policy_is_exact_and_destructive_tools_are_absent() -> None:
     assert not is_read_allowed("recipe_get_profile")
     assert not is_read_allowed("recipe_list_recipes_evil")
     assert mutation_spec("shopping_create_shopping_list") is not None
+    recipe_url_creation = mutation_spec("recipe_creator_ai_create_recipe_from_url")
+    assert recipe_url_creation is not None
+    assert recipe_url_creation.create_result_read_tool == "recipe_get_recipe"
     assert mutation_spec("shopping_purge_all") is None
     planning_patch = mutation_spec("planning_patch_meal_plan_slots")
     assert planning_patch is not None

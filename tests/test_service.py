@@ -16,6 +16,8 @@ from application.service import (
     deterministic_planning_addition_decision,
     deterministic_planning_recipe_choice_decision,
     deterministic_planning_selected_recipe_decision,
+    deterministic_recipe_creation_decision,
+    duplicate_confirmation_required,
     find_uuid,
     model_history,
     needs_planning_action_completion,
@@ -59,6 +61,7 @@ class FakeGateway:
         self.recipe_candidates: list[dict[str, Any]] = [
             {"uuid": "recipe-1", "name": "Cookies"}
         ]
+        self.recipe_creator_result: dict[str, Any] | None = None
         self.tools = [
             ToolDefinition(name="recipe_get_profile", input_schema={}),
             ToolDefinition(name="recipe_get_recipe", input_schema={}),
@@ -67,6 +70,19 @@ class FakeGateway:
             ToolDefinition(name="shopping_get_shopping_list", input_schema={}),
             ToolDefinition(name="shopping_update_shopping_list", input_schema={}),
             ToolDefinition(name="shopping_purge_all", input_schema={}),
+            ToolDefinition(
+                name="recipe_creator_ai_create_recipe_from_url",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "source_url": {"type": "string"},
+                        "allow_duplicate": {"type": "boolean"},
+                        "generate_image": {"type": "boolean"},
+                    },
+                    "required": ["source_url"],
+                    "additionalProperties": False,
+                },
+            ),
         ]
 
     async def list_tools(self, _headers: Mapping[str, str]) -> list[ToolDefinition]:
@@ -97,6 +113,22 @@ class FakeGateway:
             created = {"uuid": "list-1", "name": arguments["name"], "version": 1}
             self.state["list-1"] = created
             return created
+        if name == "recipe_creator_ai_create_recipe_from_url":
+            if self.recipe_creator_result is not None:
+                return deepcopy(self.recipe_creator_result)
+            created = {
+                "uuid": "recipe-created-1",
+                "name": "Tarte tatin",
+                "version": 1,
+            }
+            self.state[created["uuid"]] = created
+            return {
+                "recipe_uuid": created["uuid"],
+                "recipe_name": created["name"],
+                "created": True,
+                "duplicate_confirmation_required": False,
+                "image_generated": arguments.get("generate_image", True),
+            }
         if name == "shopping_update_shopping_list":
             current = self.state[str(arguments["uuid"])]
             current.update(name=arguments["name"], version=current["version"] + 1)
@@ -201,6 +233,61 @@ def test_confirmation_question_requires_an_executable_write_call() -> None:
         AssistantDecision(message="Voici votre planning."),
         history,
     )
+
+
+def test_recipe_url_creation_is_recognized_without_model_guessing() -> None:
+    decision = deterministic_recipe_creation_decision(
+        [
+            ChatMessage(
+                role=MessageRole.USER,
+                content=(
+                    "Ajoute cette recette sans image : "
+                    "https://example.test/tarte-tatin?portion=6."
+                ),
+            )
+        ]
+    )
+
+    assert decision is not None
+    assert decision.write_call == ToolCall(
+        name="recipe_creator_ai_create_recipe_from_url",
+        arguments={
+            "source_url": "https://example.test/tarte-tatin?portion=6",
+            "allow_duplicate": False,
+            "generate_image": False,
+        },
+    )
+
+
+def test_recipe_duplicate_follow_up_reuses_the_previous_url() -> None:
+    decision = deterministic_recipe_creation_decision(
+        [
+            ChatMessage(
+                role=MessageRole.USER,
+                content="Importe la recette https://example.test/tarte-tatin",
+            ),
+            ChatMessage(
+                role=MessageRole.ASSISTANT,
+                content="Cette recette existe déjà.",
+            ),
+            ChatMessage(role=MessageRole.USER, content="Crée-la quand même"),
+        ]
+    )
+
+    assert decision is not None
+    assert decision.write_call is not None
+    assert decision.write_call.arguments == {
+        "source_url": "https://example.test/tarte-tatin",
+        "allow_duplicate": True,
+        "generate_image": True,
+    }
+
+
+def test_duplicate_recipe_result_is_detected_recursively() -> None:
+    assert duplicate_confirmation_required(
+        {"result": {"duplicate_confirmation_required": True}}
+    )
+    assert not duplicate_confirmation_required({"created": True})
 
 
 def test_model_history_ignores_user_headcount_for_planning_action() -> None:
@@ -972,6 +1059,102 @@ async def test_mutation_is_proposed_then_confirmed_once_and_reread() -> None:
     assert gateway.calls == [
         ("shopping_create_shopping_list", {"name": "Goûter"}),
         ("shopping_get_shopping_list", {"uuid": "list-1"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recipe_url_creation_is_proposed_confirmed_once_and_reread() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    model = FakeModel()
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Ajoute cette recette https://example.test/tarte-tatin",
+            context(),
+        )
+    )
+    proposal_id = next(
+        item.data["proposal"]["uuid"] for item in events if item.event == "proposal"
+    )
+    proposal = await service.get_proposal(proposal_id, context())
+
+    assert proposal.status is ProposalStatus.PENDING
+    assert proposal_confirmation_message(proposal.tool) == (
+        "Je crée cette recette avec l’IA à partir de ce lien ?"
+    )
+    assert gateway.calls == []
+
+    applied = await service.confirm_proposal(
+        proposal.uuid, proposal.confirmation_digest, context()
+    )
+    repeated = await service.confirm_proposal(
+        proposal.uuid, proposal.confirmation_digest, context()
+    )
+
+    assert applied.status is ProposalStatus.APPLIED
+    assert repeated.result == applied.result
+    assert applied.result == {
+        "uuid": "recipe-created-1",
+        "name": "Tarte tatin",
+        "version": 1,
+    }
+    assert gateway.calls == [
+        (
+            "recipe_creator_ai_create_recipe_from_url",
+            {
+                "source_url": "https://example.test/tarte-tatin",
+                "allow_duplicate": False,
+                "generate_image": True,
+            },
+        ),
+        ("recipe_get_recipe", {"uuid": "recipe-created-1"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recipe_duplicate_result_stays_natural_and_is_not_reread() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.recipe_creator_result = {
+        "recipe_uuid": "recipe-existing-1",
+        "recipe_name": "Tarte tatin",
+        "created": False,
+        "duplicate_confirmation_required": True,
+        "existing_recipe_uuid": "recipe-existing-1",
+        "existing_recipe_name": "Tarte tatin",
+    }
+    service = ChatService(repository, gateway, FakeModel())
+    session = await service.create_session(context())
+    events = await collect(
+        service.stream_turn(
+            session.uuid,
+            "Importe cette recette https://example.test/tarte-tatin",
+            context(),
+        )
+    )
+    proposal_id = next(
+        item.data["proposal"]["uuid"] for item in events if item.event == "proposal"
+    )
+    proposal = await service.get_proposal(proposal_id, context())
+
+    applied = await service.confirm_proposal(
+        proposal.uuid, proposal.confirmation_digest, context()
+    )
+
+    assert applied.result == gateway.recipe_creator_result
+    assert gateway.calls == [
+        (
+            "recipe_creator_ai_create_recipe_from_url",
+            {
+                "source_url": "https://example.test/tarte-tatin",
+                "allow_duplicate": False,
+                "generate_image": True,
+            },
+        )
     ]
 
 

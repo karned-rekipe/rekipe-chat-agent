@@ -216,6 +216,25 @@ _RECIPE_CHOICE_NUMBER_MARKERS = frozenset(
     {"choix", "choisi", "choisis", "numero", "option", "prends", "veux"}
 )
 
+_RECIPE_URL = re.compile(r"https?://[^\s<>\"']+", flags=re.IGNORECASE)
+_RECIPE_CREATION_ACTION_MARKERS = (
+    "ajoute",
+    "ajouter",
+    "cree",
+    "creer",
+    "importe",
+    "importer",
+    "enregistre",
+    "enregistrer",
+)
+_RECIPE_DUPLICATE_MARKERS = (
+    "cree la quand meme",
+    "creer quand meme",
+    "meme si elle existe",
+    "accepte le doublon",
+    "cree un doublon",
+)
+
 
 @dataclass(frozen=True, slots=True)
 class RequestContext:
@@ -433,6 +452,9 @@ class ChatService:
         catalog: list[ToolDefinition],
         observations: list[ToolObservation],
     ) -> AssistantDecision:
+        recipe_creation = deterministic_recipe_creation_decision(session.messages)
+        if recipe_creation is not None:
+            return recipe_creation
         selected = deterministic_planning_selected_recipe_decision(
             session.messages,
             observations,
@@ -955,6 +977,8 @@ class ChatService:
         raw_result: Any,
         headers: Mapping[str, str],
     ) -> Any:
+        if duplicate_confirmation_required(raw_result):
+            return None
         if spec.read_tool:
             return await self._read_target(spec, arguments, headers)
         if not spec.create_result_read_tool:
@@ -1049,7 +1073,7 @@ def project_after(name: str, before: Any, arguments: Mapping[str, Any]) -> Any:
 def find_uuid(value: Any) -> str | None:
     compacted = compact_value(value)
     if isinstance(compacted, dict):
-        for key in ("uuid", "id"):
+        for key in ("uuid", "recipe_uuid", "id"):
             candidate = compacted.get(key)
             if isinstance(candidate, str):
                 return candidate
@@ -1063,6 +1087,17 @@ def find_uuid(value: Any) -> str | None:
             if found:
                 return found
     return None
+
+
+def duplicate_confirmation_required(value: Any) -> bool:
+    compacted = compact_value(value)
+    if isinstance(compacted, Mapping):
+        if compacted.get("duplicate_confirmation_required") is True:
+            return True
+        return any(duplicate_confirmation_required(item) for item in compacted.values())
+    if isinstance(compacted, list):
+        return any(duplicate_confirmation_required(item) for item in compacted)
+    return False
 
 
 def _target_value(spec: MutationSpec, arguments: Mapping[str, Any]) -> Any:
@@ -1394,6 +1429,8 @@ def _contains_marker(value: str, markers: tuple[str, ...]) -> bool:
 
 
 def proposal_confirmation_message(call: ToolCall) -> str:
+    if call.name == "recipe_creator_ai_create_recipe_from_url":
+        return "Je crée cette recette avec l’IA à partir de ce lien ?"
     if call.name in _PLANNING_PATCH_TOOLS:
         move = _planning_move_details(call)
         if move is not None:
@@ -1441,6 +1478,8 @@ def proposal_response_message(
 
 
 def proposal_applied_message(call: ToolCall) -> str:
+    if call.name == "recipe_creator_ai_create_recipe_from_url":
+        return "C’est fait : la recette a été créée avec l’IA et ajoutée à vos recettes."
     if call.name in _PLANNING_PATCH_TOOLS:
         move = _planning_move_details(call)
         if move is not None:
@@ -1457,6 +1496,67 @@ def proposal_applied_message(call: ToolCall) -> str:
                 f"{planned_date}{people}."
             )
     return "C’est fait. La modification a été appliquée dans Rekipe."
+
+
+def deterministic_recipe_creation_decision(
+    history: list[ChatMessage],
+) -> AssistantDecision | None:
+    latest = next(
+        (item for item in reversed(history) if item.role is MessageRole.USER),
+        None,
+    )
+    if latest is None:
+        return None
+
+    normalized = _normalized_text(latest.content)
+    duplicate_requested = _contains_marker(normalized, _RECIPE_DUPLICATE_MARKERS)
+    source_url, source_request = _recipe_creation_source(
+        history,
+        latest.content,
+        reuse_previous=duplicate_requested,
+    )
+
+    if source_url is None or not _contains_marker(
+        normalized, _RECIPE_CREATION_ACTION_MARKERS
+    ):
+        return None
+
+    generate_image = "sans image" not in _normalized_text(
+        f"{source_request} {latest.content}"
+    )
+    return AssistantDecision(
+        message="Je prépare la création de cette recette à partir du lien.",
+        write_call=ToolCall(
+            name="recipe_creator_ai_create_recipe_from_url",
+            arguments={
+                "source_url": source_url,
+                "allow_duplicate": duplicate_requested,
+                "generate_image": generate_image,
+            },
+        ),
+    )
+
+
+def _recipe_creation_source(
+    history: list[ChatMessage],
+    latest_content: str,
+    *,
+    reuse_previous: bool,
+) -> tuple[str | None, str]:
+    source_url = _recipe_url(latest_content)
+    if source_url is not None or not reuse_previous:
+        return source_url, latest_content
+    for item in reversed(history[:-1]):
+        if item.role is MessageRole.USER and (source_url := _recipe_url(item.content)):
+            return source_url, item.content
+    return None, latest_content
+
+
+def _recipe_url(value: str) -> str | None:
+    match = _RECIPE_URL.search(value)
+    if match is None:
+        return None
+    return match.group(0).rstrip(".,;:!?)]}»")
 
 
 def should_auto_apply_planning_addition(

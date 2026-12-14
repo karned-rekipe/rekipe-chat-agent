@@ -38,6 +38,12 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 
 - les lectures passent par `read_calls` ;
 - les mutations allowlistees produisent une `MutationProposal` ;
+- une demande naturelle de creation ou d'import de recette contenant une URL
+  est routee vers `recipe_creator_ai_create_recipe_from_url`, puis confirmee
+  avant d'appeler l'agent IA specialise ;
+- un doublon detecte n'est pas cree silencieusement : l'utilisateur peut
+  demander explicitement « cree-la quand meme », ce qui produit une nouvelle
+  proposition confirmable avec `allow_duplicate=true` ;
 - un ajout explicite au planning est applique dans le meme tour uniquement si
   la recherche ne retourne qu'une recette candidate correspondant a l'item ;
 - la recherche classe le catalogue Recipe par titre, sous-titre, description,
@@ -85,6 +91,7 @@ le meme couple sujet/tenant.
 | `REKIPE_CHAT_HOST` | `127.0.0.1` | Adresse d'ecoute |
 | `REKIPE_CHAT_PORT` | `8056` | Port API |
 | `REKIPE_CHAT_GATEWAY_URL` | `http://127.0.0.1:8051/mcp` | Endpoint MCP unique |
+| `REKIPE_CHAT_GATEWAY_TIMEOUT_SECONDS` | `300` | Timeout des actions MCP longues |
 | `REKIPE_CHAT_MONGODB_URL` | `mongodb://127.0.0.1:5971` | MongoDB |
 | `REKIPE_CHAT_AUTH_DISABLED` | `false` | Bypass local explicite |
 | `REKIPE_CHAT_AUTH_ISSUER_URL` | - | Issuer Keycloak |
