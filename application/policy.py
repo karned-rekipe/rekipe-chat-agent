@@ -93,6 +93,10 @@ MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
         expected_version_argument="expected_version",
         read_calendar_dates=True,
     ),
+    "planning_patch_calendar": MutationSpec(
+        read_tool="planning_get_meal_calendar",
+        read_calendar_dates=True,
+    ),
     "planning_transition_meal_plan_status": MutationSpec(
         read_tool="planning_get_meal_plan",
         target_argument="uuid",

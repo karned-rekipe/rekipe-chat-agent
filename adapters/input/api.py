@@ -15,9 +15,11 @@ from domain.errors import (
     ChatError,
     ExecutionInDoubtError,
     ForbiddenError,
+    ModelUnavailableError,
     NotFoundError,
     ProposalConflictError,
     ProposalExpiredError,
+    ToolNotAllowedError,
 )
 from domain.models import ChatEvent, ChatSession, MutationProposal
 from infrastructure.audit import AuditLogger
@@ -66,7 +68,9 @@ def build_app(
         status = _status_for(exc)
         return JSONResponse(
             status_code=status,
-            content={"error": {"code": exc.code, "message": str(exc)}},
+            content={
+                "error": {"code": exc.code, "message": _public_message(exc)}
+            },
         )
 
     @app.get("/health")
@@ -133,7 +137,7 @@ def build_app(
                     session_id=session_id,
                     turn_id="unknown",
                     request_id=ctx.request_id,
-                    data={"code": exc.code, "message": str(exc)},
+                    data={"code": exc.code, "message": _public_message(exc)},
                 )
                 yield _sse(error)
             except Exception:
@@ -242,3 +246,32 @@ def _status_for(exc: ChatError) -> int:
     if isinstance(exc, ExecutionInDoubtError):
         return 503
     return 422
+
+
+def _public_message(exc: ChatError) -> str:
+    """Keep protocol and infrastructure details out of the user-facing API."""
+
+    if isinstance(exc, ExecutionInDoubtError):
+        return (
+            "Je ne peux pas confirmer que la modification a été enregistrée. "
+            "Vérifiez le planning avant de réessayer."
+        )
+    if isinstance(exc, ModelUnavailableError):
+        return (
+            "Le chatbot n’est pas disponible pour le moment. "
+            "Réessayez dans quelques instants."
+        )
+    if isinstance(exc, ToolNotAllowedError):
+        return "Cette action n’est pas disponible depuis le chatbot."
+    if isinstance(exc, ProposalConflictError):
+        return (
+            "Le planning a changé depuis votre demande. "
+            "Relancez l’action pour utiliser les informations à jour."
+        )
+    if isinstance(exc, ProposalExpiredError):
+        return "Cette confirmation a expiré. Relancez votre demande."
+    if isinstance(exc, NotFoundError):
+        return "L’élément demandé n’a pas été trouvé."
+    if isinstance(exc, ForbiddenError):
+        return "Vous n’avez pas accès à cette action."
+    return "Je n’ai pas pu terminer cette demande."

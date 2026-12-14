@@ -18,6 +18,7 @@ from application.policy import (
     is_read_allowed,
     mutation_spec,
 )
+from application.recipe_search import rank_recipe_candidates
 from domain.errors import (
     ExecutionInDoubtError,
     ForbiddenError,
@@ -78,6 +79,8 @@ _SLOT_LABELS = {
 
 _SLOT_CODE_ALIASES = {
     "breakfast": "breakfast",
+    "matin": "breakfast",
+    "petit dej": "breakfast",
     "petit dejeuner": "breakfast",
     "lunch": "lunch",
     "midi": "lunch",
@@ -87,6 +90,7 @@ _SLOT_CODE_ALIASES = {
     "collation": "gouter",
     "dinner": "dinner",
     "soir": "dinner",
+    "souper": "dinner",
     "diner": "dinner",
 }
 
@@ -95,6 +99,10 @@ _PLANNING_OPERATION_ALIASES = {
     "ajoute": "add_item",
     "ajouter": "add_item",
 }
+
+_PLANNING_PATCH_TOOLS = frozenset(
+    {"planning_patch_calendar", "planning_patch_meal_plan_slots"}
+)
 
 _ACTION_MARKERS = (
     "ajoute",
@@ -113,6 +121,16 @@ _ACTION_MARKERS = (
     "renommer",
     "coche",
     "cocher",
+    "decale",
+    "decaler",
+    "deplace",
+    "deplacer",
+    "passe",
+    "passer",
+    "reporte",
+    "reporter",
+    "avance",
+    "avancer",
 )
 
 _PLANNING_ADD_MARKERS = (
@@ -272,6 +290,9 @@ class ChatService:
                     session_id,
                     turn_id,
                     context,
+                    planning_recipe_request=(
+                        _latest_user_planning_add_request(session.messages) is not None
+                    ),
                 ):
                     yield event
                 continue
@@ -323,11 +344,7 @@ class ChatService:
                     context,
                     message="Ajout dans le planning",
                 )
-                proposal = await self.confirm_proposal(
-                    proposal.uuid,
-                    proposal.confirmation_digest,
-                    context,
-                )
+                proposal = await self._auto_apply_proposal(proposal, context)
 
             async for event in self._emit_response(
                 decision,
@@ -353,12 +370,32 @@ class ChatService:
         yield self._event("text_delta", session_id, turn_id, context, text=fallback)
         yield self._event("completed", session_id, turn_id, context)
 
+    async def _auto_apply_proposal(
+        self,
+        proposal: MutationProposal,
+        context: RequestContext,
+    ) -> MutationProposal:
+        try:
+            return await self.confirm_proposal(
+                proposal.uuid,
+                proposal.confirmation_digest,
+                context,
+            )
+        except ExecutionInDoubtError:
+            return await self.get_proposal(proposal.uuid, context)
+
     async def _next_decision(
         self,
         session: ChatSession,
         catalog: list[ToolDefinition],
         observations: list[ToolObservation],
     ) -> AssistantDecision:
+        unavailable = deterministic_planning_recipe_unavailable_decision(
+            session.messages,
+            observations,
+        )
+        if unavailable is not None:
+            return unavailable
         choice = deterministic_planning_recipe_choice_decision(
             session.messages,
             observations,
@@ -384,6 +421,8 @@ class ChatService:
         session_id: str,
         turn_id: str,
         context: RequestContext,
+        *,
+        planning_recipe_request: bool,
     ) -> AsyncIterator[ChatEvent]:
         for call in calls:
             if not is_read_allowed(call.name):
@@ -391,8 +430,10 @@ class ChatService:
             yield self._event(
                 "tool_started", session_id, turn_id, context, tool=call.name
             )
-            result = await self._gateway.call_tool(
-                call.name, call.arguments, context.forwarded_headers
+            result = await self._execute_read_call(
+                call,
+                context.forwarded_headers,
+                planning_recipe_request=planning_recipe_request,
             )
             observations.append(
                 ToolObservation(call=call, result=compact_value(result))
@@ -400,6 +441,72 @@ class ChatService:
             yield self._event(
                 "tool_finished", session_id, turn_id, context, tool=call.name
             )
+
+    async def _execute_read_call(
+        self,
+        call: ToolCall,
+        headers: Mapping[str, str],
+        *,
+        planning_recipe_request: bool,
+    ) -> Any:
+        result = await self._gateway.call_tool(call.name, call.arguments, headers)
+        query = call.arguments.get("name")
+        if not _needs_recipe_fallback(call, query, result):
+            return result
+
+        recipes = await self._load_recipe_catalog(
+            call.arguments,
+            headers,
+            eligible_only=planning_recipe_request,
+        )
+        assert isinstance(query, str)
+        candidates = rank_recipe_candidates(query, recipes)
+        if candidates or not planning_recipe_request:
+            return candidates
+
+        all_recipes = await self._load_recipe_catalog(
+            call.arguments,
+            headers,
+            eligible_only=False,
+            discard_eligibility_filter=True,
+        )
+        return [
+            _unavailable_recipe(candidate)
+            for candidate in rank_recipe_candidates(query, all_recipes)
+        ]
+
+    async def _load_recipe_catalog(
+        self,
+        original_arguments: Mapping[str, Any],
+        headers: Mapping[str, str],
+        *,
+        eligible_only: bool,
+        discard_eligibility_filter: bool = False,
+    ) -> list[Mapping[str, Any]]:
+        recipes: list[Mapping[str, Any]] = []
+        page_size = 200
+        for offset in range(0, 1000, page_size):
+            ignored = {"name", "offset", "limit"}
+            if discard_eligibility_filter:
+                ignored.add("meal_planner_eligible")
+            arguments = {
+                key: value
+                for key, value in original_arguments.items()
+                if key not in ignored
+            }
+            if eligible_only:
+                arguments["meal_planner_eligible"] = True
+            arguments.update({"offset": offset, "limit": page_size})
+            page = await self._gateway.call_tool(
+                "recipe_list_recipes",
+                arguments,
+                headers,
+            )
+            items = _result_items(page, ("data", "items", "recipes"))
+            recipes.extend(items)
+            if len(items) < page_size:
+                break
+        return recipes
 
     async def _proposal_from_decision(
         self,
@@ -412,16 +519,29 @@ class ChatService:
         call = decision.write_call
         if call is None:
             return None
+        if (
+            call.name == "planning_create_meal_plan"
+            and _latest_user_planning_add_request(session.messages) is not None
+        ):
+            raise _ProposalCorrectionNeeded(
+                [
+                    "utiliser planning_get_meal_calendar puis modifier son UUID; "
+                    "ne pas créer un planning pour ajouter une recette"
+                ],
+                status="invalid_target",
+            )
         if mutation_spec(call.name) is None:
             raise ToolNotAllowedError(f"Mutation MCP non autorisée: {call.name}")
-        if call.name != "planning_patch_meal_plan_slots":
+        if call.name not in _PLANNING_PATCH_TOOLS:
             errors = [
                 *validate_tool_arguments(call, catalog),
                 *validate_mutation_semantics(call),
             ]
             if errors:
                 raise _ProposalCorrectionNeeded(errors, status="invalid_arguments")
-        elif not isinstance(call.arguments.get("uuid"), str):
+        elif call.name == "planning_patch_meal_plan_slots" and not isinstance(
+            call.arguments.get("uuid"), str
+        ):
             raise _ProposalCorrectionNeeded(
                 ["arguments.uuid: identifiant du planning obligatoire"],
                 status="invalid_arguments",
@@ -683,12 +803,7 @@ class ChatService:
             arguments,
             context.forwarded_headers,
         )
-        expected_versions: dict[str, int] = {}
-        if spec.expected_version_argument and isinstance(before, dict):
-            version = before.get("version")
-            if isinstance(version, int):
-                arguments[spec.expected_version_argument] = version
-                expected_versions[str(_target_value(spec, arguments))] = version
+        expected_versions = _inject_expected_version(spec, before, arguments)
         normalized_call = ToolCall(name=call.name, arguments=arguments)
         argument_errors = [
             *validate_tool_arguments(normalized_call, catalog),
@@ -703,7 +818,7 @@ class ChatService:
         warnings = [spec.warning] if spec.warning else []
         target = {
             "kind": call.name.split("_", 1)[0],
-            "identifier": _target_value(spec, arguments),
+            "identifier": _proposal_target_identifier(spec, before, arguments),
         }
         before_hash = digest(before)
         confirmation_hash = digest(
@@ -741,7 +856,7 @@ class ChatService:
         arguments: dict[str, Any],
         headers: Mapping[str, str],
     ) -> None:
-        if name != "planning_patch_meal_plan_slots":
+        if name not in _PLANNING_PATCH_TOOLS:
             return
         for item in _planning_recipe_items(arguments):
             recipe_uuid = item.get("recipe_uuid")
@@ -905,6 +1020,31 @@ def _target_value(spec: MutationSpec, arguments: Mapping[str, Any]) -> Any:
     return arguments.get(spec.target_argument)
 
 
+def _inject_expected_version(
+    spec: MutationSpec,
+    before: Any,
+    arguments: dict[str, Any],
+) -> dict[str, int]:
+    if not spec.expected_version_argument or not isinstance(before, Mapping):
+        return {}
+    version = before.get("version")
+    if not isinstance(version, int):
+        return {}
+    arguments[spec.expected_version_argument] = version
+    return {str(_target_value(spec, arguments)): version}
+
+
+def _proposal_target_identifier(
+    spec: MutationSpec,
+    before: Any,
+    arguments: Mapping[str, Any],
+) -> Any:
+    target = _target_value(spec, arguments)
+    if target is not None or not spec.read_calendar_dates:
+        return target
+    return before.get("uuid") if isinstance(before, Mapping) else None
+
+
 def _calendar_read_arguments(arguments: Mapping[str, Any]) -> dict[str, str]:
     payload = arguments.get("payload")
     operations = payload.get("operations") if isinstance(payload, Mapping) else None
@@ -1030,7 +1170,9 @@ def decision_guidance(
     history: list[ChatMessage],
     observations: list[ToolObservation],
 ) -> ToolObservation | None:
-    if _is_recipe_choice_response(decision, observations):
+    if _is_recipe_choice_response(
+        decision, observations
+    ) or _is_recipe_unavailable_response(decision, observations):
         return None
     if needs_planning_action_completion(decision, history):
         return ToolObservation(
@@ -1088,6 +1230,25 @@ def _is_recipe_choice_response(
     return matching_titles >= 2 and _contains_marker(
         message,
         ("laquelle", "lequel", "choisis", "choisir"),
+    )
+
+
+def _is_recipe_unavailable_response(
+    decision: AssistantDecision,
+    observations: list[ToolObservation],
+) -> bool:
+    if decision.read_calls or decision.write_call is not None:
+        return False
+    candidates = _latest_recipe_candidates(observations)
+    if not candidates or not all(
+        candidate.get("meal_planner_eligible") is False for candidate in candidates
+    ):
+        return False
+    message = _normalized_text(decision.message)
+    return any(
+        isinstance((title := candidate.get("name")), str)
+        and _normalized_text(title).strip() in message
+        for candidate in candidates
     )
 
 
@@ -1162,27 +1323,18 @@ def _contains_marker(value: str, markers: tuple[str, ...]) -> bool:
 
 
 def proposal_confirmation_message(call: ToolCall) -> str:
-    if call.name == "planning_patch_meal_plan_slots":
-        payload = call.arguments.get("payload")
-        operations = payload.get("operations") if isinstance(payload, Mapping) else None
-        if isinstance(operations, list) and len(operations) == 1:
-            operation = operations[0]
-            if isinstance(operation, Mapping) and operation.get("op") == "add_item":
-                item = operation.get("item")
-                if isinstance(item, Mapping):
-                    subject = _planning_item_label(item)
-                    slot = _SLOT_LABELS.get(
-                        str(operation.get("slot_code")),
-                        str(operation.get("slot_code", "repas")),
-                    )
-                    planned_date = _french_date(operation.get("slot_date"))
-                    headcount = item.get("headcount")
-                    people = (
-                        f" pour {headcount} personnes"
-                        if isinstance(headcount, int) and headcount > 0
-                        else ""
-                    )
-                    return f"J’ajoute {subject} au {slot} du {planned_date}{people} ?"
+    if call.name in _PLANNING_PATCH_TOOLS:
+        move = _planning_move_details(call)
+        if move is not None:
+            subject, source_date, source_slot, target_date, target_slot = move
+            return (
+                f"Je déplace {subject} du {source_slot} du {source_date} "
+                f"au {target_slot} du {target_date} ?"
+            )
+        addition = _planning_addition_details(call)
+        if addition is not None:
+            subject, slot, planned_date, people = addition
+            return f"J’ajoute {subject} au {slot} du {planned_date}{people} ?"
     labels = {
         "recipe_create_recipe": "cette recette",
         "recipe_update_recipe": "cette modification de recette",
@@ -1209,34 +1361,30 @@ def proposal_response_message(
         return decision.message
     if proposal.status is ProposalStatus.APPLIED:
         return proposal_applied_message(proposal.tool)
+    if proposal.status is ProposalStatus.IN_DOUBT:
+        return (
+            "Je ne peux pas confirmer que la modification a été enregistrée. "
+            "Vérifie le planning avant de réessayer, pour éviter un doublon."
+        )
     return proposal_confirmation_message(proposal.tool)
 
 
 def proposal_applied_message(call: ToolCall) -> str:
-    if call.name == "planning_patch_meal_plan_slots":
-        payload = call.arguments.get("payload")
-        operations = payload.get("operations") if isinstance(payload, Mapping) else None
-        if isinstance(operations, list) and len(operations) == 1:
-            operation = operations[0]
-            if isinstance(operation, Mapping) and operation.get("op") == "add_item":
-                item = operation.get("item")
-                if isinstance(item, Mapping):
-                    subject = _planning_item_label(item)
-                    slot = _SLOT_LABELS.get(
-                        str(operation.get("slot_code")),
-                        str(operation.get("slot_code", "repas")),
-                    )
-                    planned_date = _french_date(operation.get("slot_date"))
-                    headcount = item.get("headcount")
-                    people = (
-                        f" pour {headcount} personnes"
-                        if isinstance(headcount, int) and headcount > 0
-                        else ""
-                    )
-                    return (
-                        f"C’est fait : {subject} a été ajoutée au {slot} du "
-                        f"{planned_date}{people}."
-                    )
+    if call.name in _PLANNING_PATCH_TOOLS:
+        move = _planning_move_details(call)
+        if move is not None:
+            subject, _source_date, _source_slot, target_date, target_slot = move
+            return (
+                f"C’est fait : {subject} a été déplacée au {target_slot} "
+                f"du {target_date}."
+            )
+        addition = _planning_addition_details(call)
+        if addition is not None:
+            subject, slot, planned_date, people = addition
+            return (
+                f"C’est fait : {subject} a été ajoutée au {slot} du "
+                f"{planned_date}{people}."
+            )
     return "C’est fait. La modification a été appliquée dans Rekipe."
 
 
@@ -1246,13 +1394,60 @@ def should_auto_apply_planning_addition(
     history: list[ChatMessage],
 ) -> bool:
     """Auto-apply only an explicit, additive and uniquely resolved recipe request."""
-    if not _latest_user_requested_action(history):
-        return False
     recipe_uuid = _single_added_recipe_uuid(proposal.tool)
     if recipe_uuid is None:
         return False
     candidates = _latest_recipe_candidates(observations)
-    return _single_candidate_uuid(candidates) == recipe_uuid
+    if _single_candidate_uuid(candidates) != recipe_uuid:
+        return False
+    return _latest_user_requested_action(history) or _latest_user_selected_recipe(
+        history, candidates[0]
+    )
+
+
+def _latest_user_selected_recipe(
+    history: list[ChatMessage],
+    candidate: Mapping[str, Any],
+) -> bool:
+    latest_user_index = _latest_message_index(history, MessageRole.USER)
+    if latest_user_index is None:
+        return False
+    previous_assistant_index = _latest_message_index(
+        history[:latest_user_index], MessageRole.ASSISTANT
+    )
+    if previous_assistant_index is None:
+        return False
+    prompt = _normalized_text(history[previous_assistant_index].content)
+    if not _is_recipe_choice_prompt(prompt):
+        return False
+    selection = _normalized_text(history[latest_user_index].content).strip()
+    return _selection_matches_candidate(selection, candidate)
+
+
+def _latest_message_index(history: list[ChatMessage], role: MessageRole) -> int | None:
+    return next(
+        (
+            index
+            for index in range(len(history) - 1, -1, -1)
+            if history[index].role is role
+        ),
+        None,
+    )
+
+
+def _is_recipe_choice_prompt(prompt: str) -> bool:
+    return "plusieurs recette" in prompt and "laquelle" in prompt
+
+
+def _selection_matches_candidate(
+    selection: str,
+    candidate: Mapping[str, Any],
+) -> bool:
+    if re.search(r"\b[1-9]\b", selection):
+        return True
+    title = candidate.get("name")
+    normalized_title = _normalized_text(title).strip() if isinstance(title, str) else ""
+    return bool(normalized_title and normalized_title in selection)
 
 
 def deterministic_planning_addition_decision(
@@ -1277,9 +1472,8 @@ def deterministic_planning_addition_decision(
     return AssistantDecision(
         message="J’ajoute la recette au créneau demandé.",
         write_call=ToolCall(
-            name="planning_patch_meal_plan_slots",
+            name="planning_patch_calendar",
             arguments={
-                "uuid": plan_uuid,
                 "payload": {
                     "operations": [
                         {
@@ -1289,7 +1483,9 @@ def deterministic_planning_addition_decision(
                             "item": {
                                 "item_type": "recipe",
                                 "recipe_uuid": recipe_uuid,
-                                "recipe_snapshot": _recipe_snapshot(recipe, recipe_uuid),
+                                "recipe_snapshot": _recipe_snapshot(
+                                    recipe, recipe_uuid
+                                ),
                             },
                         }
                     ]
@@ -1297,6 +1493,55 @@ def deterministic_planning_addition_decision(
             },
         ),
     )
+
+
+def deterministic_planning_recipe_unavailable_decision(
+    history: list[ChatMessage],
+    observations: list[ToolObservation],
+) -> AssistantDecision | None:
+    if _latest_user_planning_add_request(history) is None:
+        return None
+    candidates = _latest_recipe_candidates(observations)
+    if not _all_recipes_unavailable(candidates):
+        return None
+    titles = _recipe_titles(candidates, limit=3)
+    if not titles:
+        return None
+    if len(titles) == 1:
+        return AssistantDecision(
+            message=(
+                f"J’ai trouvé « {titles[0]} », mais je ne peux pas l’ajouter au "
+                f"planning : {_unavailable_recipe_detail(candidates[0])}. "
+                "Complète d’abord sa fiche recette."
+            )
+        )
+    formatted = ", ".join(f"« {title} »" for title in titles)
+    return AssistantDecision(
+        message=(
+            f"J’ai trouvé {formatted}, mais aucune de ces recettes n’est encore "
+            "complète et active. Je ne peux donc pas les ajouter au planning."
+        )
+    )
+
+
+def _all_recipes_unavailable(candidates: list[Mapping[str, Any]]) -> bool:
+    return bool(candidates) and all(
+        candidate.get("meal_planner_eligible") is False for candidate in candidates
+    )
+
+
+def _recipe_titles(candidates: list[Mapping[str, Any]], *, limit: int) -> list[str]:
+    return [
+        title.strip()
+        for candidate in candidates[:limit]
+        if isinstance((title := candidate.get("name")), str) and title.strip()
+    ]
+
+
+def _unavailable_recipe_detail(candidate: Mapping[str, Any]) -> str:
+    if candidate.get("planning_unavailable_reason") == "missing_ingredients":
+        return "elle n’a pas encore d’ingrédients"
+    return "elle n’est pas encore active"
 
 
 def deterministic_planning_recipe_choice_decision(
@@ -1315,12 +1560,12 @@ def deterministic_planning_recipe_choice_decision(
     ]
     if len(titles) < 2:
         return None
-    quoted = [f"« {title} »" for title in titles]
-    choices = ", ".join(quoted[:-1]) + f" et {quoted[-1]}"
+    choices = "\n".join(
+        f"{index}. {title}" for index, title in enumerate(titles, start=1)
+    )
     return AssistantDecision(
         message=(
-            f"J’ai trouvé {len(titles)} recettes : {choices}. "
-            "Laquelle veux-tu ajouter ?"
+            f"J’ai trouvé plusieurs recettes :\n{choices}\nLaquelle veux-tu ajouter ?"
         )
     )
 
@@ -1344,22 +1589,21 @@ def _planning_target_from_observations(
     request: str,
     observations: list[ToolObservation],
 ) -> tuple[str | None, str | None]:
-    planning_list = next(
+    calendar = next(
         (
             item
             for item in reversed(observations)
-            if item.call.name == "planning_list_meal_plans"
+            if item.call.name == "planning_get_meal_calendar"
         ),
         None,
     )
-    if planning_list is None:
+    if calendar is None:
         return None, None
-    date_from = planning_list.call.arguments.get("date_from")
-    date_to = planning_list.call.arguments.get("date_to")
+    date_from = calendar.call.arguments.get("date_from")
+    date_to = calendar.call.arguments.get("date_to")
     target_date = (
         date_from
-        if isinstance(date_from, str)
-        and (date_to is None or date_to == date_from)
+        if isinstance(date_from, str) and (date_to is None or date_to == date_from)
         else _target_date_from_request(request)
     )
     return target_date, _slot_code_from_request(request)
@@ -1396,7 +1640,8 @@ def _slot_code_from_request(request: str) -> str | None:
 def _unique_read_recipe(
     observations: list[ToolObservation],
 ) -> Mapping[str, Any] | None:
-    candidate_uuid = _single_candidate_uuid(_latest_recipe_candidates(observations))
+    candidates = _latest_recipe_candidates(observations)
+    candidate_uuid = _single_candidate_uuid(candidates)
     if candidate_uuid is None:
         return None
     recipes = [
@@ -1405,7 +1650,7 @@ def _unique_read_recipe(
         if item.call.name == "recipe_get_recipe" and isinstance(item.result, Mapping)
     ]
     matches = [item for item in recipes if item.get("uuid") == candidate_uuid]
-    return matches[0] if len(matches) == 1 else None
+    return matches[0] if len(matches) == 1 else candidates[0]
 
 
 def _unique_covering_plan_uuid(
@@ -1414,26 +1659,27 @@ def _unique_covering_plan_uuid(
 ) -> str | None:
     if target_date is None:
         return None
-    planning_list = next(
+    calendar = next(
         (
-            item.result
+            item
             for item in reversed(observations)
-            if item.call.name == "planning_list_meal_plans"
+            if item.call.name == "planning_get_meal_calendar"
         ),
         None,
     )
-    plans = _result_items(planning_list, ("data", "items", "plans"))
-    matches = [
-        item
-        for item in plans
-        if isinstance(item.get("date_start"), str)
-        and isinstance(item.get("date_end"), str)
-        and item["date_start"] <= target_date <= item["date_end"]
-    ]
-    if len(matches) != 1:
+    if calendar is None or not isinstance(calendar.result, Mapping):
         return None
-    plan_uuid = matches[0].get("uuid")
+    if not _calendar_covers_date(calendar.result, target_date):
+        return None
+    plan_uuid = calendar.result.get("uuid")
     return plan_uuid if isinstance(plan_uuid, str) else None
+
+
+def _calendar_covers_date(calendar: Mapping[str, Any], target_date: str) -> bool:
+    slots = calendar.get("slots")
+    return isinstance(slots, list) and any(
+        isinstance(slot, Mapping) and slot.get("date") == target_date for slot in slots
+    )
 
 
 def _result_items(
@@ -1448,6 +1694,30 @@ def _result_items(
     if not isinstance(result, list):
         return []
     return [item for item in result if isinstance(item, Mapping)]
+
+
+def _needs_recipe_fallback(call: ToolCall, query: Any, result: Any) -> bool:
+    return (
+        call.name == "recipe_list_recipes"
+        and isinstance(query, str)
+        and bool(query.strip())
+        and not _result_items(result, ("data", "items", "recipes"))
+    )
+
+
+def _unavailable_recipe(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
+    return {
+        **candidate,
+        "meal_planner_eligible": False,
+        "planning_unavailable_reason": _planning_unavailable_reason(candidate),
+    }
+
+
+def _planning_unavailable_reason(recipe: Mapping[str, Any]) -> str:
+    ingredients = recipe.get("ingredients")
+    if not isinstance(ingredients, list) or not ingredients:
+        return "missing_ingredients"
+    return "inactive"
 
 
 def _latest_user_requested_action(history: list[ChatMessage]) -> bool:
@@ -1470,7 +1740,7 @@ def _single_added_recipe_uuid(call: ToolCall) -> str | None:
 
 
 def _single_planning_add_item(call: ToolCall) -> Mapping[str, Any] | None:
-    if call.name != "planning_patch_meal_plan_slots":
+    if call.name not in _PLANNING_PATCH_TOOLS:
         return None
     payload = call.arguments.get("payload")
     operations = payload.get("operations") if isinstance(payload, Mapping) else None
@@ -1521,6 +1791,74 @@ def _planning_item_label(item: Mapping[str, Any]) -> str:
     return "cet élément"
 
 
+def _planning_operations(call: ToolCall) -> list[Any]:
+    payload = call.arguments.get("payload")
+    operations = payload.get("operations") if isinstance(payload, Mapping) else None
+    return operations if isinstance(operations, list) else []
+
+
+def _planning_operation(
+    operations: list[Any], operation_name: str
+) -> Mapping[str, Any] | None:
+    return next(
+        (
+            operation
+            for operation in operations
+            if isinstance(operation, Mapping) and operation.get("op") == operation_name
+        ),
+        None,
+    )
+
+
+def _planning_addition_details(
+    call: ToolCall,
+) -> tuple[str, str, str, str] | None:
+    operations = _planning_operations(call)
+    if len(operations) != 1:
+        return None
+    addition = _planning_operation(operations, "add_item")
+    item = addition.get("item") if addition is not None else None
+    if addition is None or not isinstance(item, Mapping):
+        return None
+    headcount = item.get("headcount")
+    people = (
+        f" pour {headcount} personnes"
+        if isinstance(headcount, int) and headcount > 0
+        else ""
+    )
+    return (
+        _planning_item_label(item),
+        _slot_label(addition.get("slot_code")),
+        _french_date(addition.get("slot_date")),
+        people,
+    )
+
+
+def _planning_move_details(
+    call: ToolCall,
+) -> tuple[str, str, str, str, str] | None:
+    operations = _planning_operations(call)
+    if len(operations) != 2:
+        return None
+    removal = _planning_operation(operations, "remove_item")
+    addition = _planning_operation(operations, "add_item")
+    item = addition.get("item") if addition is not None else None
+    if removal is None or addition is None or not isinstance(item, Mapping):
+        return None
+    return (
+        _planning_item_label(item),
+        _french_date(removal.get("slot_date")),
+        _slot_label(removal.get("slot_code")),
+        _french_date(addition.get("slot_date")),
+        _slot_label(addition.get("slot_code")),
+    )
+
+
+def _slot_label(value: Any) -> str:
+    slot_code = str(value if value is not None else "repas")
+    return _SLOT_LABELS.get(slot_code, slot_code)
+
+
 def _french_date(value: Any) -> str:
     if isinstance(value, date):
         parsed = value
@@ -1556,7 +1894,7 @@ def validate_tool_arguments(
 
 
 def validate_mutation_semantics(call: ToolCall) -> list[str]:
-    if call.name != "planning_patch_meal_plan_slots":
+    if call.name not in _PLANNING_PATCH_TOOLS:
         return []
     payload = call.arguments.get("payload")
     operations = payload.get("operations") if isinstance(payload, Mapping) else None
@@ -1704,11 +2042,18 @@ def normalize_mutation_arguments(
     before: Any,
     arguments: dict[str, Any],
 ) -> dict[str, Any]:
-    if name != "planning_patch_meal_plan_slots" or not isinstance(before, Mapping):
+    if name not in _PLANNING_PATCH_TOOLS or not isinstance(before, Mapping):
         return arguments
     context = _planning_patch_context(before, arguments)
     if context is None:
         return arguments
+    plan_uuid = before.get("uuid")
+    if (
+        name == "planning_patch_meal_plan_slots"
+        and isinstance(plan_uuid, str)
+        and plan_uuid
+    ):
+        arguments["uuid"] = plan_uuid
     operations, slots = context
     available = _slots_by_normalized_key(slots)
     for operation in operations:
@@ -1721,7 +2066,7 @@ def validate_mutation_target(
     before: Any,
     arguments: Mapping[str, Any],
 ) -> list[str]:
-    if name != "planning_patch_meal_plan_slots" or not isinstance(before, Mapping):
+    if name not in _PLANNING_PATCH_TOOLS or not isinstance(before, Mapping):
         return []
     context = _planning_patch_context(before, arguments)
     if context is None:
@@ -1745,7 +2090,7 @@ def planning_no_attendees_message(
     before: Any,
     arguments: Mapping[str, Any],
 ) -> str | None:
-    if name != "planning_patch_meal_plan_slots" or not isinstance(before, Mapping):
+    if name not in _PLANNING_PATCH_TOOLS or not isinstance(before, Mapping):
         return None
     context = _planning_patch_context(before, arguments)
     if context is None:
@@ -1860,17 +2205,38 @@ def _planning_operation_target_error(
     operation: Any,
     slots: Mapping[tuple[Any, Any], Mapping[str, Any]],
 ) -> str | None:
-    if not _is_attendance_bound_add(operation):
+    if not isinstance(operation, Mapping):
         return None
     slot = slots.get((operation.get("slot_date"), operation.get("slot_code")))
     if slot is None:
         return f"arguments.payload.operations[{index}]: créneau introuvable"
+    if operation.get("op") == "remove_item":
+        return _remove_item_target_error(index, operation, slot)
+    if not _is_attendance_bound_add(operation):
+        return None
     if _slot_headcount(slot) > 0:
         return None
     return (
         f"arguments.payload.operations[{index}].item.headcount: "
         "aucun convive présent sur le créneau"
     )
+
+
+def _remove_item_target_error(
+    index: int,
+    operation: Mapping[str, Any],
+    slot: Mapping[str, Any],
+) -> str | None:
+    item_uuid = operation.get("item_uuid")
+    items = slot.get("items")
+    if isinstance(item_uuid, str) and isinstance(items, list):
+        found = any(
+            isinstance(item, Mapping) and item.get("uuid") == item_uuid
+            for item in items
+        )
+        if found:
+            return None
+    return f"arguments.payload.operations[{index}]: repas à déplacer introuvable"
 
 
 def _operation_no_attendees_message(
@@ -1887,10 +2253,49 @@ def _operation_no_attendees_message(
     slot_code = str(operation.get("slot_code", "repas"))
     slot_label = _SLOT_LABELS.get(slot_code, slot_code)
     planned_date = _french_date(operation.get("slot_date"))
-    return (
+    message = (
         f"Je ne peux pas ajouter {subject} au {slot_label} du {planned_date} : "
         "personne ne sera là sur ce créneau."
     )
+    alternatives = _attended_slot_alternatives(operation, slots)
+    if not alternatives:
+        return message
+    if len(alternatives) == 1:
+        return f"{message} Je peux la mettre {alternatives[0]} à la place, si tu veux."
+    return (
+        f"{message} Je peux la mettre {alternatives[0]} ou {alternatives[1]}. "
+        "Quel créneau préfères-tu ?"
+    )
+
+
+def _attended_slot_alternatives(
+    operation: Mapping[str, Any],
+    slots: Mapping[tuple[Any, Any], Mapping[str, Any]],
+) -> list[str]:
+    target_date = operation.get("slot_date")
+    target_slot = operation.get("slot_code")
+    order = {"breakfast": 0, "lunch": 1, "gouter": 2, "dinner": 3}
+    target_rank = order.get(str(target_slot), 99)
+    candidates = [
+        slot
+        for (slot_date, slot_code), slot in slots.items()
+        if slot_date == target_date
+        and slot_code != target_slot
+        and _slot_headcount(slot) > 0
+    ]
+    candidates.sort(
+        key=lambda slot: (
+            abs(order.get(str(slot.get("slot_code")), 99) - target_rank),
+            order.get(str(slot.get("slot_code")), 99),
+        )
+    )
+    return [
+        (
+            f"au {_SLOT_LABELS.get(str(slot.get('slot_code')), str(slot.get('slot_code')))} "
+            f"du {_french_date(slot.get('date'))}"
+        )
+        for slot in candidates[:2]
+    ]
 
 
 def _normalized_slot_code(value: str) -> str:

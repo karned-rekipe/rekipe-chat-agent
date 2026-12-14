@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from adapters.input.api import build_app
 from application.service import RequestContext
-from domain.errors import NotFoundError
+from domain.errors import ExecutionInDoubtError, NotFoundError
 from domain.models import (
     ChatEvent,
     ChatSession,
@@ -69,6 +69,10 @@ class StubService:
     ) -> AsyncIterator[ChatEvent]:
         if content == "error":
             raise NotFoundError("Tour introuvable")
+        if content == "in_doubt":
+            raise ExecutionInDoubtError(
+                "Résultat MCP incertain; l'écriture ne sera pas rejouée"
+            )
         yield ChatEvent(
             event="text_delta",
             session_id=session_id,
@@ -179,3 +183,11 @@ def test_api_errors_are_sanitized() -> None:
     )
     assert "event: error" in stream.text
     assert "not_found" in stream.text
+    uncertain = client.post(
+        "/v1/chat/sessions/id/messages/stream",
+        headers=HEADERS,
+        json={"content": "in_doubt"},
+    )
+    assert "event: error" in uncertain.text
+    assert "Vérifiez le planning avant de réessayer" in uncertain.text
+    assert "MCP" not in uncertain.text

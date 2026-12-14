@@ -40,9 +40,19 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 - les mutations allowlistees produisent une `MutationProposal` ;
 - un ajout explicite au planning est applique dans le meme tour uniquement si
   la recherche ne retourne qu'une recette candidate correspondant a l'item ;
-- plusieurs recettes candidates provoquent une demande de choix sans ecriture ;
+- la recherche classe le catalogue Recipe par titre, sous-titre, description,
+  type, tags et ingredients, sans dupliquer les recettes dans une base
+  vectorielle ; accents, variantes usuelles et fautes simples sont toleres ;
+- plusieurs recettes candidates provoquent une demande de choix numerotee sans
+  ecriture ; la reponse de selection applique directement l'ajout choisi ;
+- les ajouts et deplacements utilisent `planning_patch_calendar`, contrat
+  canonique qui etend le calendrier perpetuel aux dates demandees ;
 - la relecture d'un creneau passe par le calendrier Meal Planner couvrant les
   dates modifiees, afin d'utiliser ses participants calcules ;
+- un creneau sans participant n'est jamais modifie et la reponse propose, si
+  possible, des creneaux proches auxquels une personne participe ;
+- un deplacement est une seule proposition atomique `remove_item` + `add_item`
+  et reste soumis a une confirmation metier lisible ;
 - les suppressions, purges, fusions, synchronisations et operations
   administratives sont absentes ;
 - une confirmation relit la cible, controle son empreinte/version, acquiert
@@ -51,7 +61,8 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 
 L'ajout d'un outil suit `SKILLS.md` et exige les tests de proposition,
 confirmation, stale, idempotence et relecture. L'exception additive exige aussi
-un test de resolution unique et un test d'ambiguite sans ecriture.
+des tests de resolution unique, de faute de frappe, de recherche descriptive,
+d'ambiguite sans ecriture, de creneau vide et de selection explicite.
 
 ## Authentification
 
