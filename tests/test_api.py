@@ -185,6 +185,24 @@ def test_api_contract_and_sse() -> None:
     assert initialized == ["start", "stop"]
 
 
+def test_readiness_is_unavailable_when_tenant_storage_fails() -> None:
+    async def unavailable() -> None:
+        raise RuntimeError("vault detail must stay private")
+
+    app = build_app(
+        StubService(),  # type: ignore[arg-type]
+        local_authenticator(),
+        readiness=unavailable,
+    )
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "storage_unavailable"}
+    assert "vault detail" not in response.text
+
+
 def test_api_errors_are_sanitized() -> None:
     service = StubService()
     app = build_app(

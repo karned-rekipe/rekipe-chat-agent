@@ -8,7 +8,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Request
+import asyncio
+
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -45,6 +47,7 @@ def build_app(
     *,
     initialize: Callable[[], Any] | None = None,
     close: Callable[[], Any] | None = None,
+    readiness: Callable[[], Any] | None = None,
     audit: AuditLogger | None = None,
 ) -> FastAPI:
     audit_logger = audit or AuditLogger()
@@ -93,6 +96,13 @@ def build_app(
 
     @app.get("/ready")
     async def ready() -> dict[str, str]:
+        if readiness is not None:
+            try:
+                await asyncio.wait_for(readiness(), timeout=2.0)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503, detail="storage_unavailable"
+                ) from exc
         return {"status": "ready"}
 
     @app.post("/v1/chat/sessions", response_model=ChatSession, status_code=201)

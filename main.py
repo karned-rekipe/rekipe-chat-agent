@@ -30,7 +30,8 @@ else:
             vault_mount=settings.tenant_vault_mount,
             vault_path_prefix=settings.tenant_vault_path_prefix,
             ttl_seconds=settings.tenant_cache_ttl_seconds,
-        )
+        ),
+        readiness_tenant_id=settings.readiness_tenant_id,
     )
 gateway = FastMCPGatewayAdapter(
     settings.gateway_url,
@@ -42,6 +43,7 @@ app = build_app(
     RequestAuthenticator(settings),
     initialize=repository.initialize,
     close=repository.close,
+    readiness=repository.check_readiness,
 )
 
 if __name__ == "__main__":

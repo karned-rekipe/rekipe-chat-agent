@@ -62,16 +62,25 @@ def test_shared_runtime_accepts_only_https_or_internal_cluster_jwks() -> None:
     base = {
         "REKIPE_CHAT_AUTH_ISSUER_URL": "https://keycloak.example.test/realms/rekipe",
         "REKIPE_CHAT_AUTH_AUDIENCE": "rekipe-chat-agent",
+        "REKIPE_CHAT_READINESS_TENANT_ID": "fc880718-cfc4-57e4-b7c5-2ceaad4199af",
     }
-    settings = load_runtime_settings(
-        {
-            **base,
-            "REKIPE_CHAT_AUTH_JWKS_URI": (
-                "http://keycloak-keycloakx-http.keycloak.svc.cluster.local/realms/rekipe/certs"
-            ),
-        }
-    )
+    shared = {
+        **base,
+        "REKIPE_CHAT_AUTH_JWKS_URI": (
+            "http://keycloak-keycloakx-http.keycloak.svc.cluster.local/realms/rekipe/certs"
+        ),
+    }
+    settings = load_runtime_settings(shared)
     assert settings.auth_jwks_uri is not None
+
+    with pytest.raises(ValueError, match="READINESS_TENANT_ID"):
+        load_runtime_settings(
+            {
+                key: value
+                for key, value in shared.items()
+                if key != "REKIPE_CHAT_READINESS_TENANT_ID"
+            }
+        )
 
     with pytest.raises(ValueError, match="internal cluster HTTP"):
         load_runtime_settings(

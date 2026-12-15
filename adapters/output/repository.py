@@ -94,10 +94,12 @@ class MongoConversationRepository:
         database: str | None = None,
         *,
         tenant_resolver: Callable[[str], Awaitable[tuple[str, str]]] | None = None,
+        readiness_tenant_id: str | None = None,
     ) -> None:
         if tenant_resolver is None and (not mongodb_url or not database):
             raise ValueError("MongoDB statique ou tenant_resolver requis")
         self._tenant_resolver = tenant_resolver
+        self._readiness_tenant_id = readiness_tenant_id
         self._clients: dict[tuple[str, str], AsyncMongoClient[dict[str, Any]]] = {}
         self._collections: dict[str, tuple[Any, Any]] = {}
         self._initialized: set[str] = set()
@@ -118,6 +120,22 @@ class MongoConversationRepository:
     async def initialize(self) -> None:
         if self._tenant_resolver is None:
             await self._ensure_indexes(self._static_tenant_key)
+
+    async def check_readiness(self) -> None:
+        if self._tenant_resolver is None:
+            client = next(iter(self._clients.values()))
+        else:
+            if not self._readiness_tenant_id:
+                raise RuntimeError("Tenant de readiness absent")
+            mongodb_url, database = await self._tenant_resolver(
+                self._readiness_tenant_id
+            )
+            client_key = (mongodb_url, database)
+            client = self._clients.get(client_key)
+            if client is None:
+                client = AsyncMongoClient(mongodb_url, tz_aware=True)
+                self._clients[client_key] = client
+        await client.admin.command("ping")
 
     async def _ensure_indexes(self, tenant_id: str) -> tuple[Any, Any]:
         sessions, proposals = await self._for_tenant(tenant_id)

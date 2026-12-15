@@ -8,6 +8,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from arclith.infrastructure.secret_factory import build_secret_resolver
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -49,6 +50,7 @@ class RuntimeSettings(BaseModel):
     tenant_vault_mount: str = "kv"
     tenant_vault_path_prefix: str = "rekipe/tenants"
     tenant_cache_ttl_seconds: int = Field(default=300, ge=1, le=3600)
+    readiness_tenant_id: str | None = None
 
 
 def load_llm_settings(path: Path = _CONFIG_PATH) -> LLMSettings:
@@ -118,6 +120,7 @@ def load_runtime_settings(env: dict[str, str] | None = None) -> RuntimeSettings:
         tenant_cache_ttl_seconds=int(
             values.get("REKIPE_CHAT_TENANT_CACHE_TTL_SECONDS", "300")
         ),
+        readiness_tenant_id=values.get("REKIPE_CHAT_READINESS_TENANT_ID"),
     )
     _validate_runtime(settings)
     return settings
@@ -151,6 +154,14 @@ def _validate_runtime(settings: RuntimeSettings) -> None:
         _validate_local_bypass(settings)
         return
     _validate_oauth_urls(settings)
+    if not settings.readiness_tenant_id:
+        raise ValueError("REKIPE_CHAT_READINESS_TENANT_ID is required in tenant mode")
+    try:
+        parsed = UUID(settings.readiness_tenant_id)
+    except ValueError as exc:
+        raise ValueError("REKIPE_CHAT_READINESS_TENANT_ID must be a UUID") from exc
+    if str(parsed) != settings.readiness_tenant_id.lower():
+        raise ValueError("REKIPE_CHAT_READINESS_TENANT_ID must be canonical")
 
 
 def _validate_local_bypass(settings: RuntimeSettings) -> None:
