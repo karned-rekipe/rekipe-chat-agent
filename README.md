@@ -64,6 +64,9 @@ La decouverte MCP ne donne aucun droit. Les noms autorises sont enumeres dans
 - une confirmation relit la cible, controle son empreinte/version, acquiert
   atomiquement la proposition, appelle l'outil une fois, puis relit le resultat ;
 - une issue downstream incertaine devient `in_doubt` et n'est jamais retentee.
+- les sorties MCP riches sont bornées uniquement dans le prompt du modèle ; les
+  controles deterministes conservent la reponse complete et le modèle peut
+  relire une fiche précise si l'échantillon signale une troncature.
 
 L'ajout d'un outil suit `SKILLS.md` et exige les tests de proposition,
 confirmation, stale, idempotence et relecture. L'exception additive exige aussi

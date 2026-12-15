@@ -38,6 +38,9 @@ Règles de sécurité absolues :
   bien à la date ISO avant de préparer une action.
 - N'appelle que les noms exacts du catalogue. Au plus cinq lectures par tour.
 - Ne répète pas une lecture déjà présente dans OBSERVATIONS.
+- Certaines observations volumineuses sont volontairement échantillonnées et
+  portent un marqueur `_truncated_items` ou `_truncated_keys`. Réponds avec les
+  éléments visibles ; relis une fiche précise si une donnée indispensable manque.
 - Si les OBSERVATIONS suffisent, read_calls doit être vide et message doit
   répondre immédiatement avec les valeurs concrètes observées.
 - Pour une consultation, réponds avec write_call=null.
@@ -105,6 +108,41 @@ Règles de sécurité absolues :
   naturelle qui nomme l'action concrète, la date et le repas concernés.
 """.strip()
 
+_MAX_OBSERVATION_ITEMS = 12
+_MAX_OBSERVATION_KEYS = 12
+_MAX_OBSERVATION_DEPTH = 4
+_MAX_OBSERVATION_TEXT_LENGTH = 160
+_MAX_OBSERVATION_JSON_LENGTH = 12_000
+_MAX_OBSERVATION_SUMMARY_ITEMS = 8
+_MAX_OBSERVATION_SUMMARY_KEYS = 8
+_MAX_OBSERVATION_SUMMARY_TEXT_LENGTH = 80
+_OBSERVATION_KEY_PRIORITY = (
+    "uuid",
+    "id",
+    "recipe_uuid",
+    "ingredient_uuid",
+    "item_uuid",
+    "name",
+    "title",
+    "status",
+    "version",
+    "unit",
+    "quantity",
+    "green_score",
+    "rayon",
+    "group",
+    "meal_planner_eligible",
+    "slot_code",
+    "slot_date",
+    "date",
+    "items",
+    "data",
+    "result",
+)
+_OBSERVATION_KEY_RANK = {
+    key: index for index, key in enumerate(_OBSERVATION_KEY_PRIORITY)
+}
+
 
 class PydanticAIChatModel:
     def __init__(
@@ -134,7 +172,7 @@ class PydanticAIChatModel:
                 for item in history[-20:]
             ],
             "tools": [_tool_prompt(item) for item in tools],
-            "observations": [item.model_dump(mode="json") for item in observations],
+            "observations": [_observation_prompt(item) for item in observations],
         }
         try:
             agent = self._get_agent()
@@ -225,6 +263,101 @@ def _tool_prompt(tool: ToolDefinition) -> dict[str, Any]:
         "description": (tool.description or "")[:800],
         "input_schema": _compact_schema(tool.input_schema),
     }
+
+
+def _observation_prompt(observation: ToolObservation) -> dict[str, Any]:
+    """Bound untrusted MCP output before it becomes model input.
+
+    MCP catalogue calls can legitimately return hundreds of rich aggregates.
+    They remain intact for application-side deterministic controls, but the
+    model only needs a compact sample to select a concrete read or answer a
+    short listing request.
+    """
+
+    result = _compact_observation_value(observation.result)
+    if len(json.dumps(result, ensure_ascii=False, default=str)) > _MAX_OBSERVATION_JSON_LENGTH:
+        result = _observation_summary(observation.result)
+    return {
+        "call": observation.call.model_dump(mode="json"),
+        "result": result,
+    }
+
+
+def _compact_observation_value(value: Any, *, depth: int = 0) -> Any:
+    if isinstance(value, str):
+        if len(value) <= _MAX_OBSERVATION_TEXT_LENGTH:
+            return value
+        return value[:_MAX_OBSERVATION_TEXT_LENGTH] + "…"
+    if isinstance(value, dict):
+        if depth >= _MAX_OBSERVATION_DEPTH:
+            return {"_truncated_depth": True}
+        ordered = sorted(
+            value.items(),
+            key=lambda item: (
+                _OBSERVATION_KEY_RANK.get(
+                    str(item[0]), len(_OBSERVATION_KEY_RANK)
+                ),
+                str(item[0]),
+            ),
+        )
+        compacted_mapping = {
+            str(key): _compact_observation_value(item, depth=depth + 1)
+            for key, item in ordered[:_MAX_OBSERVATION_KEYS]
+        }
+        omitted = len(ordered) - len(compacted_mapping)
+        if omitted:
+            compacted_mapping["_truncated_keys"] = omitted
+        return compacted_mapping
+    if isinstance(value, list):
+        compacted_items = [
+            _compact_observation_value(item, depth=depth + 1)
+            for item in value[:_MAX_OBSERVATION_ITEMS]
+        ]
+        omitted = len(value) - len(compacted_items)
+        if omitted:
+            compacted_items.append({"_truncated_items": omitted})
+        return compacted_items
+    return value
+
+
+def _observation_summary(value: Any) -> Any:
+    if isinstance(value, list):
+        return {
+            "items": [
+                _observation_item_summary(item)
+                for item in value[:_MAX_OBSERVATION_SUMMARY_ITEMS]
+            ],
+            "_truncated_items": max(0, len(value) - _MAX_OBSERVATION_SUMMARY_ITEMS),
+        }
+    if isinstance(value, dict):
+        return {
+            "item": _observation_item_summary(value),
+            "_truncated": True,
+        }
+    return _compact_observation_value(value)
+
+
+def _observation_item_summary(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return _compact_observation_value(value)
+    summary: dict[str, Any] = {}
+    for key in _OBSERVATION_KEY_PRIORITY:
+        if len(summary) >= _MAX_OBSERVATION_SUMMARY_KEYS:
+            break
+        item = value.get(key)
+        if item is None:
+            continue
+        if isinstance(item, (dict, list)):
+            continue
+        if isinstance(item, str):
+            summary[key] = item[:_MAX_OBSERVATION_SUMMARY_TEXT_LENGTH] + (
+                "…" if len(item) > _MAX_OBSERVATION_SUMMARY_TEXT_LENGTH else ""
+            )
+        else:
+            summary[key] = item
+    if summary:
+        return summary
+    return {"_truncated": True}
 
 
 def _compact_schema(value: Any, *, property_map: bool = False) -> Any:
