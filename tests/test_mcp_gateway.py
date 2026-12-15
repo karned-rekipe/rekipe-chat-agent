@@ -71,13 +71,13 @@ def test_mcp_client_keeps_only_forwarded_headers() -> None:
         adapter._client(
             {
                 "Authorization": "Bearer token",
-                "X-Tenant-URI": "foyer",
+                "X-Rekipe-Tenant-Id": "foyer",
                 "Cookie": "secret",
             }
         )
     sent = transport.call_args.kwargs["headers"]
     assert sent == {
         "authorization": "Bearer token",
-        "x-tenant-uri": "foyer",
+        "x-rekipe-tenant-id": "foyer",
     }
     assert client.called

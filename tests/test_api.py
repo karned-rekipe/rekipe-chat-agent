@@ -106,7 +106,20 @@ class StubService:
         return self.proposal
 
 
-HEADERS = {"X-User-ID": "alice", "X-Tenant-URI": "foyer"}
+TENANT_ID = "fc880718-cfc4-57e4-b7c5-2ceaad4199af"
+MEMBERSHIP_ID = "8ec10692-f31b-5aba-9771-1b9da653c33e"
+HEADERS = {"X-User-ID": "alice", "X-Rekipe-Tenant-Id": TENANT_ID}
+
+
+def local_authenticator() -> RequestAuthenticator:
+    return RequestAuthenticator(
+        RuntimeSettings(
+            environment="local",
+            auth_disabled=True,
+            local_tenant_id=TENANT_ID,
+            local_membership_id=MEMBERSHIP_ID,
+        )
+    )
 
 
 class CapturingAudit:
@@ -129,11 +142,11 @@ def test_api_contract_and_sse() -> None:
     service = StubService()
     app = build_app(
         service,  # type: ignore[arg-type]
-        RequestAuthenticator(RuntimeSettings(auth_disabled=True)),
+        local_authenticator(),
         initialize=initialize,
         close=close,
     )
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         assert client.get("/health").json() == {"status": "ok"}
         assert client.get("/ready").json() == {"status": "ready"}
         created = client.post("/v1/chat/sessions", headers=HEADERS)
@@ -172,18 +185,36 @@ def test_api_contract_and_sse() -> None:
     assert initialized == ["start", "stop"]
 
 
+def test_readiness_is_unavailable_when_tenant_storage_fails() -> None:
+    async def unavailable() -> None:
+        raise RuntimeError("vault detail must stay private")
+
+    app = build_app(
+        StubService(),  # type: ignore[arg-type]
+        local_authenticator(),
+        readiness=unavailable,
+    )
+
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
+        response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "storage_unavailable"}
+    assert "vault detail" not in response.text
+
+
 def test_api_errors_are_sanitized() -> None:
     service = StubService()
     app = build_app(
         service,  # type: ignore[arg-type]
-        RequestAuthenticator(RuntimeSettings(auth_disabled=True)),
+        local_authenticator(),
     )
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))
     missing = client.get("/v1/chat/sessions/missing", headers=HEADERS)
     assert missing.status_code == 404
     assert missing.json()["error"]["code"] == "not_found"
     unauthorized = client.get("/v1/chat/sessions")
-    assert unauthorized.status_code == 403
+    assert unauthorized.status_code == 401
     stream = client.post(
         "/v1/chat/sessions/id/messages/stream",
         headers=HEADERS,
@@ -206,10 +237,10 @@ def test_internal_move_error_explains_recovery_without_leaking_details() -> None
     audit = CapturingAudit()
     app = build_app(
         service,  # type: ignore[arg-type]
-        RequestAuthenticator(RuntimeSettings(auth_disabled=True)),
+        local_authenticator(),
         audit=audit,  # type: ignore[arg-type]
     )
-    client = TestClient(app)
+    client = TestClient(app, client=("127.0.0.1", 50000))
 
     stream = client.post(
         "/v1/chat/sessions/id/messages/stream",

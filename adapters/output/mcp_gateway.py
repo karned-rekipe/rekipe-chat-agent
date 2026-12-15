@@ -17,8 +17,7 @@ _FORWARDED_HEADERS = frozenset(
         "traceparent",
         "tracestate",
         "x-request-id",
-        "x-tenant-id",
-        "x-tenant-uri",
+        "x-rekipe-tenant-id",
     }
 )
 
@@ -28,9 +27,7 @@ class FastMCPGatewayAdapter:
         self._url = url
         self._timeout_seconds = timeout_seconds
 
-    async def list_tools(
-        self, headers: Mapping[str, str]
-    ) -> list[ToolDefinition]:
+    async def list_tools(self, headers: Mapping[str, str]) -> list[ToolDefinition]:
         async with self._client(headers) as client:
             tools = await client.list_tools()
         return [
@@ -59,8 +56,7 @@ class FastMCPGatewayAdapter:
         if data is not None:
             return data
         return [
-            getattr(item, "text", str(item))
-            for item in getattr(result, "content", [])
+            getattr(item, "text", str(item)) for item in getattr(result, "content", [])
         ]
 
     def _client(self, headers: Mapping[str, str]) -> Client[Any]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from typing import Any
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
@@ -87,48 +88,130 @@ class MemoryConversationRepository:
 
 
 class MongoConversationRepository:
-    def __init__(self, mongodb_url: str, database: str) -> None:
-        self._client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(
-            mongodb_url,
-            tz_aware=True,
-        )
-        db = self._client[database]
-        self._sessions = db["chat_sessions"]
-        self._proposals = db["mutation_proposals"]
+    def __init__(
+        self,
+        mongodb_url: str | None = None,
+        database: str | None = None,
+        *,
+        tenant_resolver: Callable[[str], Awaitable[tuple[str, str]]] | None = None,
+        readiness_tenant_id: str | None = None,
+    ) -> None:
+        if tenant_resolver is None and (not mongodb_url or not database):
+            raise ValueError("MongoDB statique ou tenant_resolver requis")
+        self._tenant_resolver = tenant_resolver
+        self._readiness_tenant_id = readiness_tenant_id
+        self._clients: dict[tuple[str, str], AsyncMongoClient[dict[str, Any]]] = {}
+        self._collections: dict[str, tuple[Any, Any]] = {}
+        self._initialized: set[str] = set()
+        self._initialization_lock = asyncio.Lock()
+        self._static_tenant_key = "__local_static__"
+        if mongodb_url and database:
+            client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(
+                mongodb_url,
+                tz_aware=True,
+            )
+            self._clients[(mongodb_url, database)] = client
+            db = client[database]
+            self._collections[self._static_tenant_key] = (
+                db["chat_sessions"],
+                db["mutation_proposals"],
+            )
 
     async def initialize(self) -> None:
-        await self._sessions.create_index(
-            [("expires_at", ASCENDING)], expireAfterSeconds=0
+        if self._tenant_resolver is None:
+            await self._ensure_indexes(self._static_tenant_key)
+
+    async def check_readiness(self) -> None:
+        client = await self._readiness_client()
+        await client.admin.command("ping")
+
+    async def _readiness_client(self) -> AsyncMongoClient[dict[str, Any]]:
+        if self._tenant_resolver is None:
+            return next(iter(self._clients.values()))
+        if not self._readiness_tenant_id:
+            raise RuntimeError("Tenant de readiness absent")
+        mongodb_url, database = await self._tenant_resolver(self._readiness_tenant_id)
+        client_key = (mongodb_url, database)
+        cached = self._clients.get(client_key)
+        if cached is not None:
+            return cached
+        client: AsyncMongoClient[dict[str, Any]] = AsyncMongoClient(
+            mongodb_url, tz_aware=True
         )
-        await self._sessions.create_index(
-            [("tenant_id", ASCENDING), ("user_id", ASCENDING), ("updated_at", DESCENDING)]
-        )
-        await self._proposals.create_index(
-            [("purge_at", ASCENDING)], expireAfterSeconds=0
-        )
-        await self._proposals.create_index(
-            [("tenant_id", ASCENDING), ("user_id", ASCENDING), ("uuid", ASCENDING)],
-            unique=True,
-        )
+        self._clients[client_key] = client
+        return client
+
+    async def _ensure_indexes(self, tenant_id: str) -> tuple[Any, Any]:
+        sessions, proposals = await self._for_tenant(tenant_id)
+        if tenant_id in self._initialized:
+            return sessions, proposals
+        async with self._initialization_lock:
+            if tenant_id in self._initialized:
+                return sessions, proposals
+            await sessions.create_index(
+                [("expires_at", ASCENDING)], expireAfterSeconds=0
+            )
+            await sessions.create_index(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("updated_at", DESCENDING),
+                ]
+            )
+            await proposals.create_index(
+                [("purge_at", ASCENDING)], expireAfterSeconds=0
+            )
+            await proposals.create_index(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("uuid", ASCENDING),
+                ],
+                unique=True,
+            )
+            self._initialized.add(tenant_id)
+        return sessions, proposals
+
+    async def _for_tenant(self, tenant_id: str) -> tuple[Any, Any]:
+        key = self._static_tenant_key if self._tenant_resolver is None else tenant_id
+        cached = self._collections.get(key)
+        if cached is not None:
+            return cached
+        if self._tenant_resolver is None:
+            raise RuntimeError("Stockage MongoDB local absent")
+        mongodb_url, database = await self._tenant_resolver(tenant_id)
+        client_key = (mongodb_url, database)
+        client = self._clients.get(client_key)
+        if client is None:
+            client = AsyncMongoClient(mongodb_url, tz_aware=True)
+            self._clients[client_key] = client
+        db = client[database]
+        collections = (db["chat_sessions"], db["mutation_proposals"])
+        self._collections[key] = collections
+        return collections
 
     async def close(self) -> None:
-        await self._client.close()
+        for client in self._clients.values():
+            await client.close()
 
     async def create_session(self, session: ChatSession) -> ChatSession:
-        await self._sessions.insert_one(session.model_dump(mode="python"))
+        sessions, _ = await self._ensure_indexes(session.tenant_id)
+        await sessions.insert_one(session.model_dump(mode="python"))
         return session
 
     async def get_session(
         self, session_id: str, *, tenant_id: str, user_id: str
     ) -> ChatSession | None:
-        document = await self._sessions.find_one(
+        sessions, _ = await self._ensure_indexes(tenant_id)
+        document = await sessions.find_one(
             {"uuid": session_id, "tenant_id": tenant_id, "user_id": user_id},
             {"_id": 0},
         )
         return ChatSession.model_validate(document) if document else None
 
     async def save_session(self, session: ChatSession) -> ChatSession:
-        await self._sessions.replace_one(
+        sessions, _ = await self._ensure_indexes(session.tenant_id)
+        await sessions.replace_one(
             {
                 "uuid": session.uuid,
                 "tenant_id": session.tenant_id,
@@ -142,17 +225,17 @@ class MongoConversationRepository:
     async def list_sessions(
         self, *, tenant_id: str, user_id: str, limit: int
     ) -> list[ChatSession]:
+        sessions, _ = await self._ensure_indexes(tenant_id)
         cursor = (
-            self._sessions.find(
-                {"tenant_id": tenant_id, "user_id": user_id}, {"_id": 0}
-            )
+            sessions.find({"tenant_id": tenant_id, "user_id": user_id}, {"_id": 0})
             .sort("updated_at", DESCENDING)
             .limit(limit)
         )
         return [ChatSession.model_validate(item) async for item in cursor]
 
     async def save_proposal(self, proposal: MutationProposal) -> MutationProposal:
-        await self._proposals.replace_one(
+        _, proposals = await self._ensure_indexes(proposal.tenant_id)
+        await proposals.replace_one(
             {
                 "uuid": proposal.uuid,
                 "tenant_id": proposal.tenant_id,
@@ -166,7 +249,8 @@ class MongoConversationRepository:
     async def get_proposal(
         self, proposal_id: str, *, tenant_id: str, user_id: str
     ) -> MutationProposal | None:
-        document = await self._proposals.find_one(
+        _, proposals = await self._ensure_indexes(tenant_id)
+        document = await proposals.find_one(
             {"uuid": proposal_id, "tenant_id": tenant_id, "user_id": user_id},
             {"_id": 0},
         )
@@ -181,7 +265,8 @@ class MongoConversationRepository:
         confirmation_digest: str,
     ) -> MutationProposal | None:
         now = utc_now()
-        document = await self._proposals.find_one_and_update(
+        _, proposals = await self._ensure_indexes(tenant_id)
+        document = await proposals.find_one_and_update(
             {
                 "uuid": proposal_id,
                 "tenant_id": tenant_id,

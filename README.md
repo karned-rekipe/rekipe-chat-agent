@@ -79,13 +79,13 @@ OAuth est active par defaut. Le service valide signature, issuer, audience,
 expiration, sujet et role `rekipe:mcp-access`. Il propage uniquement :
 
 - `Authorization` ;
-- `X-Tenant-URI` / `X-Tenant-ID` ;
+- `X-Rekipe-Tenant-Id` ;
 - `X-Request-ID` ;
 - `traceparent` / `tracestate`.
 
 Le mode local explicite `REKIPE_CHAT_AUTH_DISABLED=true` exige toujours
-`X-User-ID` et `X-Tenant-URI`. Une session ou proposition n'est visible que par
-le meme couple sujet/tenant.
+`REKIPE_TENANT_ID` et `REKIPE_MEMBERSHIP_ID` dans l'environnement. Une session
+ou proposition n'est visible que par le meme couple sujet/tenant.
 
 ## Configuration
 
@@ -129,8 +129,7 @@ Smoke local :
 
 ```bash
 curl -fsS -X POST http://127.0.0.1:8056/v1/chat/sessions \
-  -H 'X-User-ID: local-user' \
-  -H 'X-Tenant-URI: foyer-demo'
+  -H 'X-Rekipe-Tenant-Id: fc880718-cfc4-57e4-b7c5-2ceaad4199af'
 ```
 
 ## Qualite

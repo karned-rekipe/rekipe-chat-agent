@@ -13,6 +13,10 @@ class ForbiddenError(ChatError):
     code = "forbidden"
 
 
+class AuthenticationError(ChatError):
+    code = "authentication_required"
+
+
 class ToolNotAllowedError(ChatError):
     code = "tool_not_allowed"
 
