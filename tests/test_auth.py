@@ -57,6 +57,26 @@ def test_local_auth_requires_explicit_loopback_and_configured_tenant() -> None:
     assert "cookie" not in context.forwarded_headers
 
 
+def test_documentation_is_exposed_only_with_the_loopback_bypass() -> None:
+    local_bypass = RequestAuthenticator(
+        RuntimeSettings(
+            environment="local",
+            host="127.0.0.1",
+            auth_disabled=True,
+        )
+    )
+    local_oauth = RequestAuthenticator(
+        RuntimeSettings(
+            environment="local",
+            host="127.0.0.1",
+            auth_disabled=False,
+        )
+    )
+
+    assert local_bypass.expose_documentation is True
+    assert local_oauth.expose_documentation is False
+
+
 def test_oauth_verifies_role_and_tenant() -> None:
     settings = RuntimeSettings(
         auth_disabled=False,

@@ -28,8 +28,10 @@ class RequestAuthenticator:
 
     @property
     def expose_documentation(self) -> bool:
-        return self._settings.environment == "local" and _is_loopback(
-            self._settings.host
+        return (
+            self._settings.auth_disabled
+            and self._settings.environment == "local"
+            and _is_loopback(self._settings.host)
         )
 
     def authenticate(
