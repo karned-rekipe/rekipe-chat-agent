@@ -7,7 +7,12 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from pydantic import SecretStr
 
-from adapters.output.model import PydanticAIChatModel, _SYSTEM_PROMPT, _compact_schema
+from adapters.output.model import (
+    PydanticAIChatModel,
+    _SYSTEM_PROMPT,
+    _compact_schema,
+    _observation_prompt,
+)
 from domain.errors import ModelUnavailableError
 from domain.models import (
     AssistantDecision,
@@ -134,3 +139,74 @@ def test_model_requires_a_user_choice_between_multiple_recipe_candidates() -> No
     assert "ne choisis jamais à" in _SYSTEM_PROMPT
     assert "la place de l'utilisateur" in _SYSTEM_PROMPT
     assert "current_date fourni dans le JSON du tour" in _SYSTEM_PROMPT
+
+
+def test_model_observation_prompt_bounds_a_large_catalogue() -> None:
+    observation = ToolObservation(
+        call=ToolCall(name="recipe_list_ingredients"),
+        result=[
+            {
+                "uuid": f"ingredient-{index}",
+                "name": f"Ingrédient {index}",
+                "unit": "g",
+                "quantity": index,
+                "nutrition_profile": {"notes": "x" * 10_000},
+                "substitution_profile": {"notes": "x" * 10_000},
+            }
+            for index in range(100)
+        ],
+    )
+
+    prompt_observation = _observation_prompt(observation)
+
+    result = prompt_observation["result"]
+    assert isinstance(result, list)
+    assert len(result) == 13
+    assert result[0] == {
+        "uuid": "ingredient-0",
+        "name": "Ingrédient 0",
+        "unit": "g",
+        "quantity": 0,
+        "nutrition_profile": {"notes": "x" * 160 + "…"},
+        "substitution_profile": {"notes": "x" * 160 + "…"},
+    }
+    assert result[-1] == {"_truncated_items": 88}
+
+
+def test_model_observation_prompt_summarizes_when_the_sample_is_still_large() -> None:
+    observation = ToolObservation(
+        call=ToolCall(name="recipe_list_ingredients"),
+        result=[
+            {
+                "uuid": f"ingredient-{index}",
+                "name": "x" * 10_000,
+                "title": "x" * 10_000,
+                "status": "x" * 10_000,
+                "version": "x" * 10_000,
+                "unit": "x" * 10_000,
+                "quantity": "x" * 10_000,
+                "green_score": "x" * 10_000,
+            }
+            for index in range(100)
+        ],
+    )
+
+    prompt_observation = _observation_prompt(observation)
+
+    result = prompt_observation["result"]
+    assert isinstance(result, dict)
+    assert result["_truncated_items"] == 92
+    assert len(result["items"]) == 8
+    first = result["items"][0]
+    assert first["uuid"] == "ingredient-0"
+    assert first["name"] == "x" * 80 + "…"
+    assert set(first) == {
+        "uuid",
+        "name",
+        "title",
+        "status",
+        "version",
+        "unit",
+        "quantity",
+        "green_score",
+    }
