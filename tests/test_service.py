@@ -191,9 +191,15 @@ class FakeModel:
 def context(*, tenant: str = "foyer-demo", user: str = "user-1") -> RequestContext:
     return RequestContext(
         tenant_id=tenant,
+        membership_id="8ec10692-f31b-5aba-9771-1b9da653c33e",
         user_id=user,
+        roles=frozenset({"admin"}),
+        scopes=frozenset({"recipes:read", "recipes:write"}),
         request_id="request-1",
-        forwarded_headers={"x-tenant-uri": tenant, "x-request-id": "request-1"},
+        forwarded_headers={
+            "x-rekipe-tenant-id": tenant,
+            "x-request-id": "request-1",
+        },
     )
 
 

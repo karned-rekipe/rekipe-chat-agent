@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from application.service import ChatService, RequestContext
 from domain.errors import (
     ChatError,
+    AuthenticationError,
     ExecutionInDoubtError,
     ForbiddenError,
     ModelUnavailableError,
@@ -56,14 +57,27 @@ def build_app(
         if close is not None:
             await close()
 
+    documentation: dict[str, Any] = (
+        {}
+        if authenticator.expose_documentation
+        else {
+            "docs_url": None,
+            "redoc_url": None,
+            "openapi_url": None,
+        }
+    )
     app = FastAPI(
         title="Rekipe Chat Agent",
         version="0.1.0",
         lifespan=lifespan,
+        **documentation,
     )
 
     def context(request: Request) -> RequestContext:
-        return authenticator.authenticate(request.headers)
+        return authenticator.authenticate(
+            request.headers,
+            client_host=request.client.host if request.client else None,
+        )
 
     @app.exception_handler(ChatError)
     async def chat_error_handler(_request: Request, exc: ChatError) -> JSONResponse:
@@ -275,6 +289,8 @@ def _internal_error_message(content: str) -> str:
 
 
 def _status_for(exc: ChatError) -> int:
+    if isinstance(exc, AuthenticationError):
+        return 401
     if isinstance(exc, ForbiddenError):
         return 403
     if isinstance(exc, NotFoundError):

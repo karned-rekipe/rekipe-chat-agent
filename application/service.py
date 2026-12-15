@@ -249,9 +249,16 @@ _RECIPE_DUPLICATE_MARKERS = (
 @dataclass(frozen=True, slots=True)
 class RequestContext:
     tenant_id: str
+    membership_id: str
     user_id: str
+    roles: frozenset[str]
+    scopes: frozenset[str]
     request_id: str
     forwarded_headers: Mapping[str, str]
+
+    @property
+    def can_write(self) -> bool:
+        return not self.roles.isdisjoint({"admin", "member"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -671,6 +678,8 @@ class ChatService:
         call = decision.write_call
         if call is None:
             return None
+        if not context.can_write:
+            raise ForbiddenError("Ce membership ne peut pas modifier les données")
         if (
             call.name == "planning_create_meal_plan"
             and _planning_request_for_current_turn(session.messages) is not None
@@ -782,6 +791,8 @@ class ChatService:
         confirmation_digest: str,
         context: RequestContext,
     ) -> MutationProposal:
+        if not context.can_write:
+            raise ForbiddenError("Ce membership ne peut pas confirmer une mutation")
         proposal = await self.get_proposal(proposal_id, context)
         already_applied = await self._validate_confirmable(
             proposal, confirmation_digest

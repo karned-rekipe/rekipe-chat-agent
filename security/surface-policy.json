@@ -1,0 +1,14 @@
+{
+  "default": "deny",
+  "rest": [
+    {"method": "GET", "path": "/health", "access": "anonymous-probe", "roles": []},
+    {"method": "GET", "path": "/ready", "access": "anonymous-probe", "roles": []},
+    {"method": "POST", "path": "/v1/chat/sessions", "access": "tenant-chat", "roles": ["admin", "member", "child", "guest"]},
+    {"method": "GET", "path": "/v1/chat/sessions", "access": "tenant-read", "roles": ["admin", "member", "child", "guest"]},
+    {"method": "GET", "path": "/v1/chat/sessions/{session_id}", "access": "tenant-read", "roles": ["admin", "member", "child", "guest"]},
+    {"method": "POST", "path": "/v1/chat/sessions/{session_id}/messages/stream", "access": "tenant-chat", "roles": ["admin", "member", "child", "guest"]},
+    {"method": "GET", "path": "/v1/chat/proposals/{proposal_id}", "access": "tenant-read", "roles": ["admin", "member", "child", "guest"]},
+    {"method": "POST", "path": "/v1/chat/proposals/{proposal_id}/confirm", "access": "tenant-write", "roles": ["admin", "member"]},
+    {"method": "POST", "path": "/v1/chat/proposals/{proposal_id}/cancel", "access": "tenant-cancel", "roles": ["admin", "member", "child", "guest"]}
+  ]
+}
