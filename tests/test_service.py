@@ -21,6 +21,7 @@ from application.service import (
     find_uuid,
     model_history,
     needs_planning_action_completion,
+    normalize_read_arguments,
     normalize_mutation_arguments,
     needs_slot_attendance_lookup,
     needs_write_call,
@@ -212,6 +213,56 @@ def test_nested_structured_message_is_unwrapped_before_display() -> None:
     assert unwrap_nested_decision(decision) == AssistantDecision(
         message="Pour combien de personnes ?"
     )
+
+
+def test_read_arguments_drop_only_unsupported_schema_properties() -> None:
+    call = ToolCall(name="recipe_list_ingredients", arguments={"limit": 3})
+    catalog = [
+        ToolDefinition(
+            name="recipe_list_ingredients",
+            input_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        )
+    ]
+
+    assert normalize_read_arguments(call, catalog) == ToolCall(
+        name="recipe_list_ingredients",
+        arguments={},
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_turn_drops_model_invented_ingredient_limit() -> None:
+    repository = MemoryConversationRepository()
+    gateway = FakeGateway()
+    gateway.tools.append(
+        ToolDefinition(
+            name="recipe_list_ingredients",
+            input_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        )
+    )
+    model = FakeModel(
+        AssistantDecision(
+            message="Je consulte.",
+            read_calls=[
+                ToolCall(name="recipe_list_ingredients", arguments={"limit": 3})
+            ],
+        ),
+        AssistantDecision(message="Voici trois ingrédients."),
+    )
+    service = ChatService(repository, gateway, model)
+    session = await service.create_session(context())
+
+    await collect(service.stream_turn(session.uuid, "Liste 3 ingrédients", context()))
+
+    assert gateway.calls == [("recipe_list_ingredients", {})]
 
 
 def test_confirmation_question_requires_an_executable_write_call() -> None:

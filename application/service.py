@@ -358,6 +358,7 @@ class ChatService:
             if decision.read_calls:
                 async for event in self._execute_reads(
                     decision.read_calls,
+                    catalog,
                     observations,
                     session_id,
                     turn_id,
@@ -569,6 +570,7 @@ class ChatService:
     async def _execute_reads(
         self,
         calls: list[ToolCall],
+        catalog: list[ToolDefinition],
         observations: list[ToolObservation],
         session_id: str,
         turn_id: str,
@@ -579,6 +581,7 @@ class ChatService:
         for call in calls:
             if not is_read_allowed(call.name):
                 raise ToolNotAllowedError(f"Lecture MCP non autorisée: {call.name}")
+            call = normalize_read_arguments(call, catalog)
             yield self._event(
                 "tool_started", session_id, turn_id, context, tool=call.name
             )
@@ -2687,6 +2690,37 @@ def validate_mutation_semantics(call: ToolCall) -> list[str]:
                 "chercher puis utiliser l'item recipe"
             )
     return errors
+
+
+def normalize_read_arguments(
+    call: ToolCall,
+    catalog: list[ToolDefinition],
+) -> ToolCall:
+    """Drop model-invented read arguments forbidden by an MCP schema.
+
+    The model can mistake a request such as "liste 3 ingrédients" for an API
+    pagination parameter. Read calls remain subject to the MCP contract, but
+    replaying an unsupported optional argument turns a safe consultation into a
+    gateway error. Mutations deliberately do not use this normalisation: their
+    full arguments must be explicitly validated before a proposal is prepared.
+    """
+
+    definition = next((item for item in catalog if item.name == call.name), None)
+    if definition is None:
+        return call
+    schema = definition.input_schema
+    properties = schema.get("properties")
+    if (
+        schema.get("additionalProperties") is not False
+        or not isinstance(properties, Mapping)
+    ):
+        return call
+    arguments = {
+        key: value for key, value in call.arguments.items() if key in properties
+    }
+    if len(arguments) == len(call.arguments):
+        return call
+    return ToolCall(name=call.name, arguments=arguments)
 
 
 def _json_schema_errors(schema: Any, value: Any, *, path: str) -> list[str]:
