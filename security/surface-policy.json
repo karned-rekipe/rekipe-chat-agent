@@ -3,6 +3,7 @@
   "rest": [
     {"method": "GET", "path": "/health", "access": "anonymous-probe", "roles": []},
     {"method": "GET", "path": "/ready", "access": "anonymous-probe", "roles": []},
+    {"method": "GET", "path": "/v1/onboarding/readiness", "access": "tenant-read", "roles": ["admin", "member", "child", "guest"]},
     {"method": "POST", "path": "/v1/chat/sessions", "access": "tenant-chat", "roles": ["admin", "member", "child", "guest"]},
     {"method": "GET", "path": "/v1/chat/sessions", "access": "tenant-read", "roles": ["admin", "member", "child", "guest"]},
     {"method": "GET", "path": "/v1/chat/sessions/{session_id}", "access": "tenant-read", "roles": ["admin", "member", "child", "guest"]},

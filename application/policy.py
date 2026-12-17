@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 READ_TOOL_ALLOWLIST = frozenset(
     {
+        "platform_readiness",
         "recipe_get_recipe",
         "recipe_list_recipes",
         "recipe_get_ingredient",
@@ -57,6 +58,7 @@ class MutationSpec:
     create_result_read_tool: str | None = None
     warning: str | None = None
     read_calendar_dates: bool = False
+    read_without_arguments: bool = False
 
 
 MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
@@ -85,6 +87,14 @@ MUTATION_ALLOWLIST: dict[str, MutationSpec] = {
     ),
     "planning_create_meal_plan": MutationSpec(
         create_result_read_tool="planning_get_meal_plan",
+    ),
+    "planning_update_tenant_preferences": MutationSpec(
+        read_tool="planning_get_tenant_preferences",
+        expected_version_argument="expected_version",
+        read_without_arguments=True,
+    ),
+    "planning_create_household_member": MutationSpec(
+        warning="Une nouvelle personne sera ajoutée au foyer.",
     ),
     "planning_update_meal_plan": MutationSpec(
         read_tool="planning_get_meal_plan",

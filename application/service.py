@@ -34,6 +34,7 @@ from domain.models import (
     ChatSession,
     MessageRole,
     MutationProposal,
+    OnboardingReadiness,
     ProposalStatus,
     ToolCall,
     ToolDefinition,
@@ -41,6 +42,7 @@ from domain.models import (
     new_id,
     utc_now,
 )
+from application.onboarding import OnboardingReadinessChecker
 from domain.ports import ChatModel, ConversationRepository, MCPGateway
 
 _SENSITIVE_FIELDS = frozenset(
@@ -333,6 +335,12 @@ class ChatService:
             user_id=context.user_id,
             limit=min(max(limit, 1), 50),
         )
+
+    async def onboarding_readiness(
+        self,
+        context: RequestContext,
+    ) -> OnboardingReadiness:
+        return await OnboardingReadinessChecker(self._gateway).check(context)
 
     async def stream_turn(
         self,
@@ -1082,6 +1090,8 @@ class ChatService:
     ) -> Any:
         if not spec.read_tool:
             return None
+        if spec.read_without_arguments:
+            return await self._gateway.call_tool(spec.read_tool, {}, headers)
         if spec.read_calendar_dates:
             calendar_arguments = _calendar_read_arguments(arguments)
             return await self._gateway.call_tool(
@@ -2721,9 +2731,8 @@ def normalize_read_arguments(
         return call
     schema = definition.input_schema
     properties = schema.get("properties")
-    if (
-        schema.get("additionalProperties") is not False
-        or not isinstance(properties, Mapping)
+    if schema.get("additionalProperties") is not False or not isinstance(
+        properties, Mapping
     ):
         return call
     arguments = {

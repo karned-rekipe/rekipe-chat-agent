@@ -26,7 +26,7 @@ from domain.errors import (
     ProposalExpiredError,
     ToolNotAllowedError,
 )
-from domain.models import ChatEvent, ChatSession, MutationProposal
+from domain.models import ChatEvent, ChatSession, MutationProposal, OnboardingReadiness
 from infrastructure.audit import AuditLogger
 from infrastructure.auth import RequestAuthenticator
 
@@ -117,6 +117,18 @@ def build_app(
             session_id=session.uuid,
         )
         return session
+
+    @app.get("/v1/onboarding/readiness", response_model=OnboardingReadiness)
+    async def onboarding_readiness(
+        ctx: RequestContext = Depends(context),
+    ) -> OnboardingReadiness:
+        result = await service.onboarding_readiness(ctx)
+        audit_logger.record(
+            ctx,
+            action="onboarding.readiness",
+            outcome="ready" if result.ready else "incomplete",
+        )
+        return result
 
     @app.get("/v1/chat/sessions", response_model=list[ChatSession])
     async def list_sessions(
