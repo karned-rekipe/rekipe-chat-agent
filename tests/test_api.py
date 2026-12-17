@@ -11,7 +11,11 @@ from domain.models import (
     ChatEvent,
     ChatSession,
     MutationProposal,
+    OnboardingReadiness,
     ProposalStatus,
+    ReadinessEvidence,
+    ReadinessLevel,
+    ReadinessState,
     ToolCall,
     utc_now,
 )
@@ -56,6 +60,23 @@ class StubService:
     ) -> list[ChatSession]:
         assert limit > 0
         return [self.session]
+
+    async def onboarding_readiness(self, _ctx: RequestContext) -> OnboardingReadiness:
+        return OnboardingReadiness(
+            ready=False,
+            estimated_minutes=5,
+            evidence=(
+                ReadinessEvidence(
+                    key="first_recipe",
+                    level=ReadinessLevel.REQUIRED,
+                    state=ReadinessState.MISSING,
+                    owner="recipe",
+                    read_tool="recipe_list_recipes",
+                    message="Créez votre première recette.",
+                ),
+            ),
+            next_question="Comment souhaitez-vous créer votre recette ?",
+        )
 
     async def get_session(self, session_id: str, _ctx: RequestContext) -> ChatSession:
         if session_id == "missing":
@@ -152,6 +173,10 @@ def test_api_contract_and_sse() -> None:
         created = client.post("/v1/chat/sessions", headers=HEADERS)
         assert created.status_code == 201
         assert client.get("/v1/chat/sessions", headers=HEADERS).status_code == 200
+        readiness = client.get("/v1/onboarding/readiness", headers=HEADERS)
+        assert readiness.status_code == 200
+        assert readiness.json()["ready"] is False
+        assert readiness.json()["evidence"][0]["owner"] == "recipe"
         assert (
             client.get(
                 f"/v1/chat/sessions/{service.session.uuid}", headers=HEADERS

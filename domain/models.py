@@ -35,6 +35,19 @@ class ProposalStatus(StrEnum):
     FAILED = "failed"
 
 
+class ReadinessLevel(StrEnum):
+    REQUIRED = "required"
+    RECOMMENDED = "recommended"
+    OPTIONAL = "optional"
+    DEFERRED = "deferred"
+
+
+class ReadinessState(StrEnum):
+    COMPLETE = "complete"
+    MISSING = "missing"
+    UNAVAILABLE = "unavailable"
+
+
 class ChatMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -132,3 +145,25 @@ class ChatEvent(BaseModel):
     turn_id: str
     request_id: str
     data: dict[str, Any] = Field(default_factory=dict)
+
+
+class ReadinessEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    key: str
+    level: ReadinessLevel
+    state: ReadinessState
+    owner: str
+    read_tool: str
+    correction_tools: tuple[str, ...] = ()
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class OnboardingReadiness(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ready: bool
+    estimated_minutes: int = Field(ge=0, le=60)
+    evidence: tuple[ReadinessEvidence, ...]
+    next_question: str | None = None
