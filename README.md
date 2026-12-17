@@ -20,6 +20,11 @@ workspace Rekipe.
 
 | Methode | Route | Role |
 |---|---|---|
+| `GET` | `/v1/onboarding/readiness` | Relire les preuves détenues par les domaines |
+| `POST` | `/v1/onboarding/sessions` | Démarrer ou reprendre le parcours structuré |
+| `GET` | `/v1/onboarding/sessions/current` | Retrouver le parcours sur un autre appareil |
+| `POST` | `/v1/onboarding/sessions/{uuid}/refresh` | Revalider l'état métier réel |
+| `POST` | `/v1/onboarding/sessions/{uuid}/cancel` | Annuler le parcours sans mutation métier |
 | `POST` | `/v1/chat/sessions` | Creer une session |
 | `GET` | `/v1/chat/sessions` | Lister les sessions du sujet et du tenant |
 | `GET` | `/v1/chat/sessions/{uuid}` | Relire une session et son historique |
@@ -30,6 +35,18 @@ workspace Rekipe.
 
 Evenements SSE : `started`, `progress`, `tool_started`, `tool_finished`,
 `text_delta`, `proposal`, `completed` et `error`.
+
+## Onboarding reprenable
+
+Le parcours d'onboarding est une session de conversation typée. Il conserve
+uniquement son état technique (`not_started`, `collecting`, `proposal_ready`,
+`applying`, `blocked`, `completed` ou `cancelled`) ; les personnes,
+préférences et recettes restent détenues par leurs domaines. Chaque reprise
+relit la readiness réelle et réutilise la même session pour le couple
+tenant/sujet, y compris depuis un autre appareil. Une confirmation passe par
+la proposition MCP idempotente habituelle, puis le résultat est relu avant de
+marquer le parcours terminé. Une annulation ne déclenche aucune écriture
+métier et un redémarrage crée une nouvelle session isolée.
 
 ## Securite des outils
 

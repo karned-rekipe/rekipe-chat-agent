@@ -8,7 +8,13 @@ from copy import deepcopy
 from typing import Any
 from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
 
-from domain.models import ChatSession, MutationProposal, ProposalStatus, utc_now
+from domain.models import (
+    ChatSession,
+    ChatSessionKind,
+    MutationProposal,
+    ProposalStatus,
+    utc_now,
+)
 
 
 class MemoryConversationRepository:
@@ -46,6 +52,20 @@ class MemoryConversationRepository:
             if item.tenant_id == tenant_id and item.user_id == user_id
         ]
         return sorted(sessions, key=lambda item: item.updated_at, reverse=True)[:limit]
+
+    async def get_latest_onboarding_session(
+        self, *, tenant_id: str, user_id: str
+    ) -> ChatSession | None:
+        sessions = [
+            item
+            for item in self.sessions.values()
+            if item.tenant_id == tenant_id
+            and item.user_id == user_id
+            and item.kind is ChatSessionKind.ONBOARDING
+        ]
+        if not sessions:
+            return None
+        return deepcopy(max(sessions, key=lambda item: item.updated_at))
 
     async def save_proposal(self, proposal: MutationProposal) -> MutationProposal:
         self.proposals[proposal.uuid] = deepcopy(proposal)
@@ -158,6 +178,14 @@ class MongoConversationRepository:
                     ("updated_at", DESCENDING),
                 ]
             )
+            await sessions.create_index(
+                [
+                    ("tenant_id", ASCENDING),
+                    ("user_id", ASCENDING),
+                    ("kind", ASCENDING),
+                    ("updated_at", DESCENDING),
+                ]
+            )
             await proposals.create_index(
                 [("purge_at", ASCENDING)], expireAfterSeconds=0
             )
@@ -232,6 +260,21 @@ class MongoConversationRepository:
             .limit(limit)
         )
         return [ChatSession.model_validate(item) async for item in cursor]
+
+    async def get_latest_onboarding_session(
+        self, *, tenant_id: str, user_id: str
+    ) -> ChatSession | None:
+        sessions, _ = await self._ensure_indexes(tenant_id)
+        document = await sessions.find_one(
+            {
+                "tenant_id": tenant_id,
+                "user_id": user_id,
+                "kind": ChatSessionKind.ONBOARDING.value,
+            },
+            {"_id": 0},
+            sort=[("updated_at", DESCENDING)],
+        )
+        return ChatSession.model_validate(document) if document else None
 
     async def save_proposal(self, proposal: MutationProposal) -> MutationProposal:
         _, proposals = await self._ensure_indexes(proposal.tenant_id)

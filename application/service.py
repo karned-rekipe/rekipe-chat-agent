@@ -32,10 +32,15 @@ from domain.models import (
     ChatEvent,
     ChatMessage,
     ChatSession,
+    ChatSessionKind,
     MessageRole,
     MutationProposal,
+    OnboardingProgress,
     OnboardingReadiness,
+    OnboardingStatus,
     ProposalStatus,
+    ReadinessLevel,
+    ReadinessState,
     ToolCall,
     ToolDefinition,
     ToolObservation,
@@ -342,6 +347,168 @@ class ChatService:
     ) -> OnboardingReadiness:
         return await OnboardingReadinessChecker(self._gateway).check(context)
 
+    async def start_onboarding(
+        self,
+        context: RequestContext,
+    ) -> OnboardingProgress:
+        self._require_onboarding_admin(context)
+        session = await self._repository.get_latest_onboarding_session(
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+        )
+        if (
+            session is None
+            or session.expires_at <= utc_now()
+            or session.onboarding_status is OnboardingStatus.CANCELLED
+        ):
+            now = utc_now()
+            session = ChatSession(
+                tenant_id=context.tenant_id,
+                user_id=context.user_id,
+                kind=ChatSessionKind.ONBOARDING,
+                onboarding_status=OnboardingStatus.NOT_STARTED,
+                title="Configuration du foyer",
+                expires_at=now + self._limits.session_ttl,
+            )
+            session = await self._repository.create_session(session)
+        return await self._refresh_onboarding_progress(session, context)
+
+    async def current_onboarding(
+        self,
+        context: RequestContext,
+    ) -> OnboardingProgress:
+        self._require_onboarding_admin(context)
+        session = await self._repository.get_latest_onboarding_session(
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+        )
+        if session is None or session.expires_at <= utc_now():
+            raise NotFoundError("Parcours d’onboarding introuvable")
+        return await self._refresh_onboarding_progress(session, context)
+
+    async def refresh_onboarding(
+        self,
+        session_id: str,
+        context: RequestContext,
+    ) -> OnboardingProgress:
+        self._require_onboarding_admin(context)
+        session = await self.get_session(session_id, context)
+        self._require_onboarding_session(session)
+        return await self._refresh_onboarding_progress(session, context)
+
+    async def cancel_onboarding(
+        self,
+        session_id: str,
+        context: RequestContext,
+    ) -> OnboardingProgress:
+        self._require_onboarding_admin(context)
+        session = await self.get_session(session_id, context)
+        self._require_onboarding_session(session)
+        session.onboarding_status = OnboardingStatus.CANCELLED
+        self._touch_session(session)
+        session = await self._repository.save_session(session)
+        readiness = await self.onboarding_readiness(context)
+        return OnboardingProgress(
+            session=session,
+            status=OnboardingStatus.CANCELLED,
+            readiness=readiness,
+        )
+
+    async def _refresh_onboarding_progress(
+        self,
+        session: ChatSession,
+        context: RequestContext,
+    ) -> OnboardingProgress:
+        self._require_onboarding_session(session)
+        readiness = await self.onboarding_readiness(context)
+        if session.onboarding_status is OnboardingStatus.CANCELLED:
+            status = OnboardingStatus.CANCELLED
+        elif readiness.ready:
+            status = OnboardingStatus.COMPLETED
+        elif any(
+            item.level is ReadinessLevel.REQUIRED
+            and item.state is ReadinessState.UNAVAILABLE
+            for item in readiness.evidence
+        ):
+            status = OnboardingStatus.BLOCKED
+        else:
+            status = await self._onboarding_activity_status(session)
+        if session.onboarding_status is not status:
+            session.onboarding_status = status
+            self._touch_session(session)
+            session = await self._repository.save_session(session)
+        return OnboardingProgress(
+            session=session,
+            status=status,
+            readiness=readiness,
+        )
+
+    async def _onboarding_activity_status(
+        self,
+        session: ChatSession,
+    ) -> OnboardingStatus:
+        seen: set[str] = set()
+        for message in reversed(session.messages):
+            proposal_id = message.proposal_id
+            if proposal_id is None or proposal_id in seen:
+                continue
+            seen.add(proposal_id)
+            proposal = await self._repository.get_proposal(
+                proposal_id,
+                tenant_id=session.tenant_id,
+                user_id=session.user_id,
+            )
+            if proposal is None:
+                continue
+            if (
+                proposal.status is ProposalStatus.PENDING
+                and proposal.expires_at <= utc_now()
+            ):
+                proposal.status = ProposalStatus.EXPIRED
+                proposal.updated_at = utc_now()
+                await self._repository.save_proposal(proposal)
+            if proposal.status is ProposalStatus.PENDING:
+                return OnboardingStatus.PROPOSAL_READY
+            if proposal.status is ProposalStatus.EXECUTING:
+                return OnboardingStatus.APPLYING
+            if proposal.status in {
+                ProposalStatus.IN_DOUBT,
+                ProposalStatus.FAILED,
+                ProposalStatus.STALE,
+            }:
+                return OnboardingStatus.BLOCKED
+            break
+        return OnboardingStatus.COLLECTING
+
+    @staticmethod
+    def _require_onboarding_admin(context: RequestContext) -> None:
+        if "admin" not in context.roles:
+            raise ForbiddenError("Seul un administrateur peut configurer le foyer")
+
+    @staticmethod
+    def _require_onboarding_session(session: ChatSession) -> None:
+        if session.kind is not ChatSessionKind.ONBOARDING:
+            raise NotFoundError("Parcours d’onboarding introuvable")
+
+    async def _set_onboarding_status(
+        self,
+        session_id: str,
+        context: RequestContext,
+        status: OnboardingStatus,
+    ) -> ChatSession | None:
+        session = await self._repository.get_session(
+            session_id,
+            tenant_id=context.tenant_id,
+            user_id=context.user_id,
+        )
+        if session is None or session.kind is not ChatSessionKind.ONBOARDING:
+            return None
+        if session.onboarding_status is OnboardingStatus.CANCELLED:
+            return session
+        session.onboarding_status = status
+        self._touch_session(session)
+        return await self._repository.save_session(session)
+
     async def stream_turn(
         self,
         session_id: str,
@@ -349,6 +516,7 @@ class ChatService:
         context: RequestContext,
     ) -> AsyncIterator[ChatEvent]:
         session = await self.get_session(session_id, context)
+        session = await self._prepare_onboarding_turn(session)
         turn_id = new_id()
         yield self._event("started", session_id, turn_id, context)
 
@@ -743,8 +911,7 @@ class ChatService:
                 proposal_id=proposal.uuid if proposal else None,
             )
         )
-        self._touch_session(session)
-        await self._repository.save_session(session)
+        await self._save_response_session(session, proposal, context)
         if proposal is not None and proposal.status is ProposalStatus.APPLIED:
             yield self._event(
                 "proposal",
@@ -772,6 +939,37 @@ class ChatService:
             model_usage=_model_usage(self._model),
         )
 
+    async def _prepare_onboarding_turn(self, session: ChatSession) -> ChatSession:
+        if session.kind is not ChatSessionKind.ONBOARDING:
+            return session
+        if session.onboarding_status is OnboardingStatus.CANCELLED:
+            raise ProposalConflictError("Ce parcours a été annulé")
+        if session.onboarding_status is OnboardingStatus.COMPLETED:
+            return session
+        session.onboarding_status = OnboardingStatus.COLLECTING
+        self._touch_session(session)
+        return await self._repository.save_session(session)
+
+    async def _save_response_session(
+        self,
+        session: ChatSession,
+        proposal: MutationProposal | None,
+        context: RequestContext,
+    ) -> None:
+        if session.kind is ChatSessionKind.ONBOARDING:
+            if proposal is not None and proposal.status is ProposalStatus.PENDING:
+                session.onboarding_status = OnboardingStatus.PROPOSAL_READY
+            elif session.onboarding_status is not OnboardingStatus.COMPLETED:
+                session.onboarding_status = OnboardingStatus.COLLECTING
+        self._touch_session(session)
+        await self._repository.save_session(session)
+        if (
+            session.kind is ChatSessionKind.ONBOARDING
+            and proposal is not None
+            and proposal.status is ProposalStatus.APPLIED
+        ):
+            await self._refresh_onboarding_progress(session, context)
+
     async def get_proposal(
         self, proposal_id: str, context: RequestContext
     ) -> MutationProposal:
@@ -794,7 +992,13 @@ class ChatService:
             raise ProposalConflictError("Cette proposition n'est plus annulable")
         proposal.status = ProposalStatus.CANCELLED
         proposal.updated_at = utc_now()
-        return await self._repository.save_proposal(proposal)
+        proposal = await self._repository.save_proposal(proposal)
+        await self._set_onboarding_status(
+            proposal.session_id,
+            context,
+            OnboardingStatus.COLLECTING,
+        )
+        return proposal
 
     async def confirm_proposal(
         self,
@@ -810,18 +1014,44 @@ class ChatService:
         )
         if already_applied:
             await self._record_applied_proposal_message(proposal)
+            onboarding = await self._set_onboarding_status(
+                proposal.session_id,
+                context,
+                OnboardingStatus.APPLYING,
+            )
+            if onboarding is not None:
+                await self._refresh_onboarding_progress(onboarding, context)
             return proposal
 
         spec = mutation_spec(proposal.tool.name)
         if spec is None:
             raise ToolNotAllowedError("Mutation MCP non autorisée")
-        current = await self._read_target(
-            spec, proposal.tool.arguments, context.forwarded_headers
+        onboarding = await self._set_onboarding_status(
+            proposal.session_id,
+            context,
+            OnboardingStatus.APPLYING,
         )
-        await self._reject_stale(proposal, current)
-        claimed = await self._claim_proposal(proposal, confirmation_digest, context)
-        applied = await self._execute_claimed(claimed, spec, current, context)
-        await self._record_applied_proposal_message(applied)
+        try:
+            current = await self._read_target(
+                spec, proposal.tool.arguments, context.forwarded_headers
+            )
+            await self._reject_stale(proposal, current)
+            claimed = await self._claim_proposal(
+                proposal, confirmation_digest, context
+            )
+            applied = await self._execute_claimed(claimed, spec, current, context)
+            await self._record_applied_proposal_message(applied)
+        except Exception:
+            if onboarding is not None:
+                await self._set_onboarding_status(
+                    proposal.session_id,
+                    context,
+                    OnboardingStatus.BLOCKED,
+                )
+            raise
+        if onboarding is not None:
+            refreshed = await self.get_session(onboarding.uuid, context)
+            await self._refresh_onboarding_progress(refreshed, context)
         return applied
 
     async def _record_applied_proposal_message(

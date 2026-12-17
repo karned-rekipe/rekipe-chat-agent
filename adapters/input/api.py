@@ -26,7 +26,13 @@ from domain.errors import (
     ProposalExpiredError,
     ToolNotAllowedError,
 )
-from domain.models import ChatEvent, ChatSession, MutationProposal, OnboardingReadiness
+from domain.models import (
+    ChatEvent,
+    ChatSession,
+    MutationProposal,
+    OnboardingProgress,
+    OnboardingReadiness,
+)
 from infrastructure.audit import AuditLogger
 from infrastructure.auth import RequestAuthenticator
 
@@ -129,6 +135,62 @@ def build_app(
             outcome="ready" if result.ready else "incomplete",
         )
         return result
+
+    @app.post("/v1/onboarding/sessions", response_model=OnboardingProgress)
+    async def start_onboarding(
+        ctx: RequestContext = Depends(context),
+    ) -> OnboardingProgress:
+        progress = await service.start_onboarding(ctx)
+        audit_logger.record(
+            ctx,
+            action="onboarding.start",
+            outcome=progress.status.value,
+            session_id=progress.session.uuid,
+        )
+        return progress
+
+    @app.get(
+        "/v1/onboarding/sessions/current",
+        response_model=OnboardingProgress,
+    )
+    async def current_onboarding(
+        ctx: RequestContext = Depends(context),
+    ) -> OnboardingProgress:
+        return await service.current_onboarding(ctx)
+
+    @app.post(
+        "/v1/onboarding/sessions/{session_id}/refresh",
+        response_model=OnboardingProgress,
+    )
+    async def refresh_onboarding(
+        session_id: str,
+        ctx: RequestContext = Depends(context),
+    ) -> OnboardingProgress:
+        progress = await service.refresh_onboarding(session_id, ctx)
+        audit_logger.record(
+            ctx,
+            action="onboarding.refresh",
+            outcome=progress.status.value,
+            session_id=session_id,
+        )
+        return progress
+
+    @app.post(
+        "/v1/onboarding/sessions/{session_id}/cancel",
+        response_model=OnboardingProgress,
+    )
+    async def cancel_onboarding(
+        session_id: str,
+        ctx: RequestContext = Depends(context),
+    ) -> OnboardingProgress:
+        progress = await service.cancel_onboarding(session_id, ctx)
+        audit_logger.record(
+            ctx,
+            action="onboarding.cancel",
+            outcome=progress.status.value,
+            session_id=session_id,
+        )
+        return progress
 
     @app.get("/v1/chat/sessions", response_model=list[ChatSession])
     async def list_sessions(

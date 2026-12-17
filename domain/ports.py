@@ -28,6 +28,10 @@ class ConversationRepository(Protocol):
         self, *, tenant_id: str, user_id: str, limit: int
     ) -> list[ChatSession]: ...
 
+    async def get_latest_onboarding_session(
+        self, *, tenant_id: str, user_id: str
+    ) -> ChatSession | None: ...
+
     async def save_proposal(self, proposal: MutationProposal) -> MutationProposal: ...
 
     async def get_proposal(
