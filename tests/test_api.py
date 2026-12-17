@@ -10,8 +10,11 @@ from domain.errors import ExecutionInDoubtError, NotFoundError
 from domain.models import (
     ChatEvent,
     ChatSession,
+    ChatSessionKind,
     MutationProposal,
+    OnboardingProgress,
     OnboardingReadiness,
+    OnboardingStatus,
     ProposalStatus,
     ReadinessEvidence,
     ReadinessLevel,
@@ -76,6 +79,35 @@ class StubService:
                 ),
             ),
             next_question="Comment souhaitez-vous créer votre recette ?",
+        )
+
+    async def start_onboarding(self, ctx: RequestContext) -> OnboardingProgress:
+        self.session.kind = ChatSessionKind.ONBOARDING
+        self.session.onboarding_status = OnboardingStatus.COLLECTING
+        return OnboardingProgress(
+            session=self.session,
+            status=OnboardingStatus.COLLECTING,
+            readiness=await self.onboarding_readiness(ctx),
+        )
+
+    async def current_onboarding(self, ctx: RequestContext) -> OnboardingProgress:
+        return await self.start_onboarding(ctx)
+
+    async def refresh_onboarding(
+        self, _session_id: str, ctx: RequestContext
+    ) -> OnboardingProgress:
+        return await self.start_onboarding(ctx)
+
+    async def cancel_onboarding(
+        self, _session_id: str, ctx: RequestContext
+    ) -> OnboardingProgress:
+        progress = await self.start_onboarding(ctx)
+        progress.session.onboarding_status = OnboardingStatus.CANCELLED
+        return progress.model_copy(
+            update={
+                "session": progress.session,
+                "status": OnboardingStatus.CANCELLED,
+            }
         )
 
     async def get_session(self, session_id: str, _ctx: RequestContext) -> ChatSession:
@@ -177,6 +209,23 @@ def test_api_contract_and_sse() -> None:
         assert readiness.status_code == 200
         assert readiness.json()["ready"] is False
         assert readiness.json()["evidence"][0]["owner"] == "recipe"
+        onboarding = client.post("/v1/onboarding/sessions", headers=HEADERS)
+        assert onboarding.status_code == 200
+        assert onboarding.json()["status"] == "collecting"
+        current = client.get(
+            "/v1/onboarding/sessions/current", headers=HEADERS
+        )
+        assert current.json()["session"]["kind"] == "onboarding"
+        refreshed = client.post(
+            f"/v1/onboarding/sessions/{service.session.uuid}/refresh",
+            headers=HEADERS,
+        )
+        assert refreshed.json()["status"] == "collecting"
+        cancelled_onboarding = client.post(
+            f"/v1/onboarding/sessions/{service.session.uuid}/cancel",
+            headers=HEADERS,
+        )
+        assert cancelled_onboarding.json()["status"] == "cancelled"
         assert (
             client.get(
                 f"/v1/chat/sessions/{service.session.uuid}", headers=HEADERS

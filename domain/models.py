@@ -35,6 +35,21 @@ class ProposalStatus(StrEnum):
     FAILED = "failed"
 
 
+class ChatSessionKind(StrEnum):
+    CONVERSATION = "conversation"
+    ONBOARDING = "onboarding"
+
+
+class OnboardingStatus(StrEnum):
+    NOT_STARTED = "not_started"
+    COLLECTING = "collecting"
+    PROPOSAL_READY = "proposal_ready"
+    APPLYING = "applying"
+    BLOCKED = "blocked"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+
+
 class ReadinessLevel(StrEnum):
     REQUIRED = "required"
     RECOMMENDED = "recommended"
@@ -64,6 +79,8 @@ class ChatSession(BaseModel):
     uuid: str = Field(default_factory=new_id)
     tenant_id: str = Field(min_length=1, max_length=255)
     user_id: str = Field(min_length=1, max_length=255)
+    kind: ChatSessionKind = ChatSessionKind.CONVERSATION
+    onboarding_status: OnboardingStatus | None = None
     title: str = Field(default="Nouvelle conversation", max_length=120)
     messages: list[ChatMessage] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
@@ -167,3 +184,11 @@ class OnboardingReadiness(BaseModel):
     estimated_minutes: int = Field(ge=0, le=60)
     evidence: tuple[ReadinessEvidence, ...]
     next_question: str | None = None
+
+
+class OnboardingProgress(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session: ChatSession
+    status: OnboardingStatus
+    readiness: OnboardingReadiness
